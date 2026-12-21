@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="weave.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- icons: one set, used by the tabs and by the component tree's column headers -->
+  <svg width="0" height="0" style="position:absolute">
+    <symbol id="i-parts" viewBox="0 0 16 16"><path d="M2.5 3.5h4M5 3.5v9h3.5M5 8h3.5M10 6.5h3.5v3H10zM10 11h3.5v3H10zM10 2h3.5v3H10z" fill="none" stroke="currentColor" stroke-width="1.1"/></symbol>
+    <symbol id="i-toon" viewBox="0 0 16 16"><path d="M2.5 13.5l1-3.5 7.5-7.5 2.5 2.5-7.5 7.5zM9.5 4l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></symbol>
+    <symbol id="i-ao" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor" opacity="0.55"/></symbol>
+    <symbol id="i-color" viewBox="0 0 16 16"><path d="M8 2.2c2.3 2.8 4 4.9 4 7a4 4 0 0 1-8 0c0-2.1 1.7-4.2 4-7z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></symbol>
+    <symbol id="i-bold" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="2.4"/></symbol>
+    <symbol id="i-output" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M2.5 11.5l3.5-3.5 2.5 2.5 2-2 3 3" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.5 3.5h4.2l1.5 1.5h7.3v8h-13z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></symbol>
+  </svg>
+
+  <header class="top">
+    <div class="doc" id="docName">—</div>
+    <div class="warning small" id="stale" hidden>Model changed since the last render: use Render</div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab" data-tab="parts" role="tab" title="Components and their Toon / AO / Color / Bold flags"><svg><use href="#i-parts"/></svg>Parts</button>
+    <button class="tab" data-tab="toon" role="tab" title="Toon lines: the parts with Toon on"><svg><use href="#i-toon"/></svg>Toon</button>
+    <button class="tab" data-tab="ao" role="tab" title="Ambient occlusion, light and ground: the parts with AO on"><svg><use href="#i-ao"/></svg>AO</button>
+    <button class="tab" data-tab="color" role="tab" title="Colour source, blend and shadow colour: the parts with Color on"><svg><use href="#i-color"/></svg>Color</button>
+    <button class="tab" data-tab="bold" role="tab" title="Bold outlines and the assembly stroke: the parts with Bold on"><svg><use href="#i-bold"/></svg>Bold</button>
+    <button class="tab" data-tab="output" role="tab" title="Image size, quality and files"><svg><use href="#i-output"/></svg>Output</button>
+  </nav>
+
+  <main>
+    <!-- PARTS -->
+    <section class="pane" data-pane="parts">
+      <div class="tree-head">
+        <span></span>
+        <button class="col-tab" data-goto="toon" title="Toon lines (opens the Toon tab)"><svg><use href="#i-toon"/></svg></button>
+        <button class="col-tab" data-goto="ao" title="Ambient occlusion; off = flat (opens the AO tab)"><svg><use href="#i-ao"/></svg></button>
+        <button class="col-tab" data-goto="color" title="Appearance colour; off = white (opens the Color tab)"><svg><use href="#i-color"/></svg></button>
+        <button class="col-tab" data-goto="bold" title="Bold outline; a parent outlines its group as one shape (opens the Bold tab)"><svg><use href="#i-bold"/></svg></button>
+      </div>
+      <div id="tree" class="tree"></div>
+    </section>
+
+    <!-- TOON -->
+    <section class="pane" data-pane="toon">
+      <div class="group">
+        <div class="gh">Lines <span class="unit">px at 1080</span></div>
+        <div class="prop" title="Width of the toon lines">
+          <label>Detail</label><input type="range" min="0" max="8" step="0.5" data-pref="detailPx"><input type="number" step="0.5" min="0" max="50" data-pref="detailPx" required></div>
+        <div class="prop" title="Silhouettes this many times heavier than the lines inside the shape: the outer shape reads first">
+          <label>Silhouette ×</label><input type="range" min="1" max="4" step="0.1" data-pref="silhouetteWeight"><input type="number" step="0.1" min="1" max="6" data-pref="silhouetteWeight" required></div>
+        <div class="prop" title="Colour of the toon lines (bold outlines have their own, on the Bold tab)">
+          <label>Color</label><span></span><button class="swatch" data-color-pref="lineColor" title="Pick a colour"><span></span></button></div>
+        <div class="prop" title="Opacity of the toon lines: lower lets them sit back behind the bold outlines">
+          <label>Opacity %</label><input type="range" min="0" max="100" step="5" data-pref="lineOpacity"><input type="number" step="5" min="0" max="100" data-pref="lineOpacity" required></div>
+        <label class="prop toggle-row" title="Lines where parts touch or pass through each other: tube joints, clips, parts sitting on a base"><span>Intersections</span><input type="checkbox" class="toggle" data-pref="intersections"></label>
+        <div class="prop" title="Edges sharper than this get a line. Lower = only the sharpest edges">
+          <label>Crease angle</label><input type="range" min="90" max="179" step="1" data-pref="creaseDeg"><input type="number" step="5" min="90" max="179" data-pref="creaseDeg" required></div>
+      </div>
+      <div class="group fusion-only">
+        <div class="gh">From Fusion</div>
+        <label class="prop toggle-row" title="Keep Fusion's own edge lines (Shaded with visible edges only) under the toon lines: every B-rep edge, including tangent edges. Technical illustrations often read better with them">
+          <span>Fusion edges</span><input type="checkbox" class="toggle" data-pref="fusionEdges"></label>
+      </div>
+    </section>
+
+    <!-- AO -->
+    <section class="pane" data-pane="ao">
+      <div class="group">
+        <div class="gh">Light</div>
+        <div class="prop" title="Brightness in stops. Rhino's Arctic is about +0.6: up-facing surfaces go pure white">
+          <label>Exposure</label><input type="range" min="-2" max="3" step="0.1" data-pref="exposure"><input type="number" step="0.1" min="-2" max="3" data-pref="exposure" required></div>
+        <div class="prop" title="Soft light from above, a little left of the camera, as % of the sky. 0 = pure ambient occlusion">
+          <label>Key light %</label><input type="range" min="0" max="200" step="5" data-pref="key"><input type="number" step="5" min="0" max="200" data-pref="key" required></div>
+        <div class="prop" title="100% = full ambient occlusion; lower lifts crevices toward flat">
+          <label>AO strength %</label><input type="range" min="0" max="100" step="5" data-pref="aoStrength"><input type="number" step="5" min="0" max="100" data-pref="aoStrength" required></div>
+      </div>
+      <div class="group">
+        <div class="gh">Behaviour</div>
+        <label class="prop toggle-row" title="Light bounces once between parts: lighter crevices">
+          <span>Bounce light</span><input type="checkbox" class="toggle" data-pref="bounce"></label>
+        <label class="prop toggle-row" title="Mesh bodies (STL/OBJ imports, scans): on shades them smooth across the facets, off keeps the facets">
+          <span>Smooth meshes</span><input type="checkbox" class="toggle" data-pref="smoothMeshes"></label>
+      </div>
+      <div class="group">
+        <div class="gh">Ground</div>
+        <label class="prop toggle-row" title="Invisible ground under the model that catches its ambient occlusion (in alpha on a transparent background)">
+          <span>Ground shadow</span><input type="checkbox" class="toggle" data-pref="ground"></label>
+        <label class="prop toggle-row ground-only" title="Off: the ground shadow also shades walls near it (like Rhino). On: walls see the sky below the horizon, as if the floor reflected it">
+          <span>Ground reflects light</span><input type="checkbox" class="toggle" data-pref="groundBounce"></label>
+        <label class="prop toggle-row ground-only" title="On: under the model's floor (the lowest large downward-facing surface). Off: at the height below">
+          <span>Auto height</span><input type="checkbox" class="toggle" data-pref="groundAuto"></label>
+        <div class="prop ground-only ground-manual" title="Height of the ground along the view's up axis, in the design's units">
+          <label>Height (<span id="lengthUnits"></span>)</label><span></span><input type="number" step="any" data-pref="groundHeight" required></div>
+      </div>
+    </section>
+
+    <!-- COLOR -->
+    <section class="pane" data-pane="color">
+      <div class="group">
+        <div class="gh">Source</div>
+        <div class="seg" data-pref-bool="fusionShading" role="radiogroup" aria-label="Colour source">
+          <button data-value="false" title="Our flat appearance colours, textures and decals">Flat</button>
+          <button data-value="true" title="Fusion's shaded viewport: its colours with its image-based light. The add-in captures in plain Shaded with Fusion's Ambient Occlusion toggled off (it assumes AO is on), then puts both back">Fusion</button>
+        </div>
+        <div class="prop fusion-only" title="Mix our flat appearance colours into Fusion's capture: 0 = Fusion only, 100 = flat colour with Fusion's coverage">
+          <label>Flat color %</label><input type="range" min="0" max="100" step="5" data-pref="flatMix"><input type="number" step="5" min="0" max="100" data-pref="flatMix" required></div>
+      </div>
+      <div class="group">
+        <div class="gh">Look <span class="unit">shadow blend and color</span></div>
+        <div class="prop" title="Presets set the shadow blend and shadow color below. Change any value and the look reads Custom">
+          <label>Preset</label><select id="lookPreset" class="wide"></select></div>
+        <div class="prop look-save" title="Save the current shadow blend and color as a look of your own">
+          <label>Save as</label><input type="text" id="lookName" placeholder="Name" maxlength="40"><button id="btnLookSave" disabled>Save</button></div>
+        <div class="prop" title="Read the layer opacities of the Inkwell PSD open in Photoshop (shadow blend layers, lines, outlines, highlight) back into these settings">
+          <label>Photoshop</label><span></span><button id="btnPullLook" class="btn-outline">Pull look</button></div>
+        <div class="prop" id="lookDeleteRow" hidden>
+          <label></label><span class="caption-label" id="lookDeleteNote"></span><button id="btnLookDelete" title="Delete this saved look">Delete</button></div>
+      </div>
+      <div class="group">
+        <div class="gh">Shadow blend <span class="unit">% of each mode</span></div>
+        <div class="prop" title="Multiply the AO over the colour: neutral, soft">
+          <label>Multiply</label><input type="range" min="0" max="200" step="5" data-pref="blendMultiply"><input type="number" step="5" min="0" max="200" data-pref="blendMultiply" required></div>
+        <div class="prop" title="Linear burn: darker, flatter shadows, close to painted ones">
+          <label>Linear burn</label><input type="range" min="0" max="200" step="5" data-pref="blendLinearBurn"><input type="number" step="5" min="0" max="200" data-pref="blendLinearBurn" required></div>
+        <div class="prop" title="Color burn: saturates colours in the shadows; no effect on pure white">
+          <label>Color burn</label><input type="range" min="0" max="200" step="5" data-pref="blendColorBurn"><input type="number" step="5" min="0" max="200" data-pref="blendColorBurn" required></div>
+      </div>
+      <div class="group">
+        <div class="gh">Shadow color</div>
+        <div class="prop" title="Hue of the shadows, applied in the shadows only. Grey = neutral; a warm brown keeps yellows and oranges from going olive">
+          <label>Tint</label><span></span><button class="swatch" data-color-pref="shadowTint" title="Pick a colour"><span></span></button></div>
+        <div class="prop" title="Shadows take a muted version of the colour under them: blue on blue, amber on amber. White and grey parts stay neutral">
+          <label>Local color %</label><input type="range" min="0" max="200" step="10" data-pref="shadowLocal"><input type="number" step="10" min="0" max="200" data-pref="shadowLocal" required></div>
+        <div class="prop" title="How far the local shadow hue moves toward red-magenta: blue goes purple, amber goes red">
+          <label>Hue shift °</label><input type="range" min="0" max="90" step="5" data-pref="shadowHueShift"><input type="number" step="5" min="0" max="90" data-pref="shadowHueShift" required></div>
+      </div>
+      <div class="group">
+        <div class="gh">Highlight <span class="unit">from the key light</span></div>
+        <label class="prop toggle-row" title="A flat glint where surfaces face the key light's reflection: a strip along tubes, like a gel-pen highlight on a marker rendering"><span>Highlight</span><input type="checkbox" class="toggle" data-pref="highlight"></label>
+        <div class="prop hl-only" title="How wide the glint is, in degrees of surface angle: wider strips on tubes, more of each flat face">
+          <label>Size °</label><input type="range" min="2" max="30" step="1" data-pref="highlightSize"><input type="number" step="1" min="1" max="45" data-pref="highlightSize" required></div>
+        <div class="prop hl-only" title="Edge softness: 0 is a crisp graphic shape">
+          <label>Softness %</label><input type="range" min="0" max="90" step="5" data-pref="highlightSoft"><input type="number" step="5" min="0" max="95" data-pref="highlightSoft" required></div>
+        <div class="prop hl-only">
+          <label>Opacity %</label><input type="range" min="0" max="100" step="5" data-pref="highlightOpacity"><input type="number" step="5" min="0" max="100" data-pref="highlightOpacity" required></div>
+        <div class="prop hl-only">
+          <label>Color</label><span></span><button class="swatch" data-color-pref="highlightColor" title="Pick a colour"><span></span></button></div>
+      </div>
+      <div class="group">
+        <div class="gh">Emissive <span class="unit">appearances with emission on</span></div>
+        <div class="prop" title="Soft outer glow around emissive parts, like a Photoshop outer glow. Size in px at 1080 lines; 0 = off">
+          <label>Glow px</label><input type="range" min="0" max="120" step="2" data-pref="glowPx"><input type="number" step="2" min="0" max="200" data-pref="glowPx" required></div>
+        <div class="prop" title="How strong the glow is">
+          <label>Glow %</label><input type="range" min="0" max="200" step="10" data-pref="glowStrength"><input type="number" step="10" min="0" max="200" data-pref="glowStrength" required></div>
+      </div>
+    </section>
+
+    <!-- BOLD -->
+    <section class="pane" data-pane="bold">
+      <div class="group">
+        <div class="gh">Bold outlines <span class="unit">px at 1080</span></div>
+        <div class="prop" title="Outline around parts and groups with Bold on">
+          <label>Width</label><input type="range" min="0" max="16" step="0.5" data-pref="boldPx"><input type="number" step="0.5" min="0" max="50" data-pref="boldPx" required></div>
+        <div class="prop" title="Colour of the bold outlines (parts and groups)">
+          <label>Color</label><span></span><button class="swatch" data-color-pref="boldColor" title="Pick a colour"><span></span></button></div>
+        <div class="prop" title="Opacity of the bold outlines">
+          <label>Opacity %</label><input type="range" min="0" max="100" step="5" data-pref="boldOpacity"><input type="number" step="5" min="0" max="100" data-pref="boldOpacity" required></div>
+      </div>
+      <div class="group">
+        <div class="gh">Assembly stroke</div>
+        <label class="prop toggle-row" title="An outside stroke around the whole assembly, like a Photoshop stroke on a cut-out">
+          <span>Stroke</span><input type="checkbox" class="toggle" data-pref="assemblyStroke"></label>
+        <div class="prop stroke-only" title="Stroke width">
+          <label>Width</label><input type="range" min="0" max="40" step="0.5" data-pref="assemblyPx"><input type="number" step="0.5" min="0" max="100" data-pref="assemblyPx" required></div>
+        <div class="prop stroke-only" title="Colour of the assembly stroke: white makes a sticker-style outline on dark slides">
+          <label>Color</label><span></span><button class="swatch" data-color-pref="assemblyColor" title="Pick a colour"><span></span></button></div>
+        <div class="prop stroke-only" title="Opacity of the assembly stroke">
+          <label>Opacity %</label><input type="range" min="0" max="100" step="5" data-pref="assemblyOpacity"><input type="number" step="5" min="0" max="100" data-pref="assemblyOpacity" required></div>
+      </div>
+    </section>
+
+    <!-- OUTPUT -->
+    <section class="pane" data-pane="output">
+      <div class="group">
+        <div class="gh">Image</div>
+        <div class="prop" title="The render is a centred crop of the viewport with this shape; the viewport dims what's outside it"><label>Aspect</label><select data-pref="aspect"><option value="viewport">Viewport</option><option value="16:9">16:9</option><option value="3:2">3:2</option><option value="4:3">4:3</option><option value="1:1">1:1</option><option value="4:5">4:5</option><option value="9:16">9:16</option></select></div>
+        <label class="prop toggle-row aspect-only" title="Dim the viewport outside the frame while this palette is open"><span>Show frame</span><input type="checkbox" class="toggle" data-pref="showFrame"></label>
+        <div class="prop"><label>Size</label><select data-pref="resolution"><option value="viewport">Viewport</option><option value="custom">Custom width</option></select></div>
+        <div class="prop viewport-only"><label>Scale</label><select data-pref="scale"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option></select></div>
+        <div class="prop custom-only" title="The height follows the viewport's shape: the render is always what you see on screen">
+          <label>Width</label><span class="pair wide"><input type="number" data-pref="width" min="16" max="16384" required><span id="customHeight"></span></span></div>
+        <div class="prop" title="PSD: also saves every layer (colour, the three shadow blend layers, highlight, glow, lines, outlines) and has Photoshop stack them into a PSD with the same blend modes and opacities"><label>Format</label><select data-pref="outputFormat"><option value="png">PNG</option><option value="psd">PNG + PSD layers</option></select></div>
+        <div class="prop"><label>Background</label><select data-pref="background"><option value="white">White</option><option value="transparent">Transparent</option></select></div>
+      </div>
+      <div class="group">
+        <div class="gh">Quality</div>
+        <div class="prop"><label>Samples</label><select data-pref="quality"><option value="draft">Draft (48)</option><option value="final">Final (256)</option></select></div>
+        <label class="prop toggle-row" title="Off keeps the render's natural grain: coarser at Draft, finer at Final">
+          <span>Denoise</span><input type="checkbox" class="toggle" data-pref="denoise"></label>
+      </div>
+      <div class="group">
+        <div class="gh">Settings</div>
+        <div class="field col path">
+          <span class="caption-label">Output folder</span>
+          <input type="text" data-pref="outputDir" required>
+          <button id="btnFolder" class="btn-icon field-btn" title="Open the output folder"><svg><use href="#i-folder"/></svg></button>
+        </div>
+        <label class="prop toggle-row" title="Open the image when the render finishes"><span>Open when done</span><input type="checkbox" class="toggle" data-pref="openWhenDone"></label>
+        <label class="field col">Blender <input type="text" data-pref="blenderPath" placeholder="auto-detect"></label>
+        <div class="caption" id="blenderFound"></div>
+        <div class="prop" style="margin-top: var(--sp-s)" title="Meshes are cached per body; clear if a part looks stale">
+          <label>Mesh cache</label><span></span><button id="btnClearCache" class="btn-outline">Clear</button></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="footer">
+    <div class="progress" id="progress" hidden><div class="bar" id="progressBar"></div></div>
+    <div class="status-line" id="status"></div>
+    <div class="actions">
+      <button id="btnFull" class="btn-solid" title="Export the model and render">Render</button>
+      <button id="btnCamera" class="btn-outline">Update</button>
+      <button id="btnCancel" class="btn-outline" hidden>Cancel</button>
+      <span class="grow"></span>
+      <button id="btnClose" class="btn-outline">Close</button>
+    </div>
+  </div>
+
+<script src="palette.js"></script>
+</body>
+</html>

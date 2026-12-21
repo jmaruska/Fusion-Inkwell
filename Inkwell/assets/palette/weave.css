@@ -1,0 +1,116 @@
+/* Weave (Autodesk's HIG) starter for Fusion palettes.
+   Source: github.com/Autodesk/hig (Weave), tokens from the npm package @weave-design/theme-data
+   (build/json/<theme>/resolvedRoles.json; 1.3.1 here). Themes: darkBlue (Fusion's dark UI),
+   lightGray (its light UI), darkGray; densities high / medium / low (palettes: high).
+   Copy into the page's <style>; set <html class="light"> for the light theme. */
+
+:root {                                     /* dark blue, high density */
+  --surface-100: #454f61;   /* inputs, raised cards */
+  --surface-200: #3b4453;   /* cards, tiles */
+  --surface-250: #2e3440;   /* the page */
+  --surface-300: #222933;
+  --text: #f5f5f5;
+  --text-dim: rgba(245, 245, 245, 0.7);      /* captions, secondary */
+  --text-faint: rgba(245, 245, 245, 0.4);    /* placeholders, disabled */
+  --icon: #a2a6b0;          --icon-hover: #d0d2d7;
+  --divider: rgba(188, 211, 238, 0.1);       /* lightweight */
+  --divider-heavy: rgba(188, 211, 238, 0.25);
+  --border-base: rgba(188, 211, 238, 0.5);   /* checkbox, outline button */
+  --border-hover: rgba(188, 211, 238, 0.75);
+  --input-border: rgba(188, 211, 238, 0.2);
+  --accent: #38abdf;        /* indicator on, focus, links */
+  --solid: #0696d7;         /* solid (primary) button, toggle on */
+  --halo-hover: rgba(188, 211, 238, 0.15);
+  --halo-pressed: rgba(188, 211, 238, 0.25);
+  --halo-focus: rgba(56, 171, 223, 0.35);
+  --checked: #ffffff;  --checked-hover: #bcd3ee;  --tick: #3b4453;
+  --thumb: #bcd3ee;  --track: rgba(188, 211, 238, 0.2);
+  --error: #eb5555;  --warning: #fbb549;  --success: #87b340;  --info: #38abdf;
+  --radius: 2px;
+  --sp-xs: 4px; --sp-s: 8px; --sp-m: 12px; --sp-l: 16px;
+  --font: ArtifaktElement, "Artifakt Element", -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+html.light {                                /* light gray, high density */
+  --surface-100: #ffffff;  --surface-200: #f5f5f5;  --surface-250: #eeeeee;  --surface-300: #d9d9d9;
+  --text: #3c3c3c;  --text-dim: rgba(60, 60, 60, 0.7);  --text-faint: rgba(60, 60, 60, 0.4);
+  --icon: #808080;  --icon-hover: #3c3c3c;
+  --divider: rgba(60, 60, 60, 0.1);  --divider-heavy: rgba(60, 60, 60, 0.25);
+  --border-base: rgba(102, 102, 102, 0.7);  --border-hover: #666666;  --input-border: rgba(128, 128, 128, 0.2);
+  --accent: #0696d7;  --solid: #0696d7;
+  --halo-hover: rgba(128, 128, 128, 0.15);  --halo-pressed: rgba(128, 128, 128, 0.25);  --halo-focus: rgba(6, 150, 215, 0.35);
+  --checked: #3c3c3c;  --checked-hover: #666666;  --tick: #ffffff;
+  --thumb: #666666;  --track: rgba(128, 128, 128, 0.3);
+  --error: #dd2222;  --warning: #faa21b;  --success: #6a9728;  --info: #0696d7;
+}
+
+* { box-sizing: border-box; }
+/* the page background on html too: a docked or stretched palette shows it, not Fusion's grey */
+html { background: var(--surface-250); overflow-y: auto; scrollbar-gutter: stable; }
+body { margin: 0; padding: var(--sp-m) var(--sp-m) var(--sp-l); background: var(--surface-250); color: var(--text);
+       font: 400 12px/1.333 var(--font); user-select: none; }
+
+/* scrollbar: thin pill */
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-thumb { background: var(--divider-heavy); border-radius: 4px; }
+
+/* section caption over a lightweight divider */
+.heading { font-size: 11px; line-height: 1.27; color: var(--text-dim); padding-bottom: var(--sp-xs);
+           margin: var(--sp-l) 0 var(--sp-xs); border-bottom: 1px solid var(--divider); }
+.heading:first-child { margin-top: 0; }
+
+/* a row: control + label */
+.item { display: flex; align-items: center; gap: var(--sp-s); min-height: 24px; cursor: pointer; }
+.item.sub { padding-left: 22px; }
+.disabled { opacity: 0.4; pointer-events: none; }
+
+/* checkbox: 12 px square, base border; checked filled with a tick */
+input[type=checkbox] { -webkit-appearance: none; appearance: none; margin: 0; flex: none; width: 12px; height: 12px;
+                       border: 1px solid var(--border-base); border-radius: 0; background: var(--surface-100);
+                       display: grid; place-items: center; cursor: pointer; }
+input[type=checkbox]:hover { box-shadow: 0 0 0 2px var(--halo-hover); }
+input[type=checkbox]:active { box-shadow: 0 0 0 4px var(--halo-pressed); }
+input[type=checkbox]:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--halo-focus); }
+input[type=checkbox]:checked { background: var(--checked); border-color: var(--checked); }
+input[type=checkbox]:checked:hover { background: var(--checked-hover); border-color: var(--checked-hover); }
+input[type=checkbox]:checked::after { content: ''; width: 6px; height: 3px; margin-top: -2px;
+                                      border: solid var(--tick); border-width: 0 0 1.5px 1.5px; transform: rotate(-45deg); }
+
+/* toggle: 26 x 15 pill, 9 px thumb; on is the solid blue. <input type=checkbox class=toggle> */
+input.toggle { width: 26px; height: 15px; border-radius: 1000em; background: var(--surface-100);
+               border: 1px solid var(--border-base); display: block; position: relative; }
+input.toggle::after { content: ''; position: absolute; top: 2px; left: 2px; width: 9px; height: 9px; border-radius: 50%;
+                      background: var(--thumb); border: 0; margin: 0; transform: none; transition: left 0.12s; }
+input.toggle:checked, input.toggle:checked:hover { background: var(--solid); border-color: var(--solid); }
+input.toggle:checked::after { left: 13px; width: 9px; height: 9px; margin: 0; border: 0; border-radius: 50%;
+                              transform: none; background: #ffffff; }
+
+/* slider: 1 px track filled to the value (set --fill: 0..100% from JS), 4 x 16 thumb */
+input[type=range] { -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 16px; margin: 0;
+                    background: transparent; cursor: pointer; }
+input[type=range]::-webkit-slider-runnable-track { height: 1px;
+  background: linear-gradient(90deg, var(--thumb) var(--fill, 50%), var(--track) var(--fill, 50%)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 4px; height: 16px; margin-top: -7.5px;
+                                          background: var(--thumb); border-radius: 0; }
+input[type=range]:hover::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--halo-hover); }
+input[type=range]:active::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--halo-pressed); }
+
+/* buttons: outline (secondary), solid (primary), icon */
+button { font: 600 12px/14px var(--font); cursor: pointer; border-radius: var(--radius); }
+.btn-outline { padding: 4px 12px; background: transparent; color: var(--text); border: 1px solid var(--border-base); }
+.btn-outline:hover { box-shadow: 0 0 0 2px var(--halo-hover); }
+.btn-outline:active { border-color: var(--border-hover); box-shadow: 0 0 0 4px var(--halo-pressed); }
+.btn-solid { padding: 5px 12px; background: var(--solid); color: #ffffff; border: 0; }
+.btn-solid:hover { box-shadow: 0 0 0 2px var(--halo-hover); }
+.btn-icon { width: 24px; height: 24px; display: grid; place-items: center; background: transparent; border: 0;
+            color: var(--icon); padding: 0; }
+.btn-icon:hover { color: var(--icon-hover); background: var(--halo-hover); }
+button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--halo-focus); }
+
+/* footer: our own Close (create the palette with showCloseButton False) so notes / status can sit
+   beside it; pinned to the bottom of a flex-column body */
+.footer { display: flex; align-items: center; gap: var(--sp-xs); margin: var(--sp-s) calc(-1 * var(--sp-m)) 0;
+          padding: var(--sp-s) var(--sp-m); border-top: 1px solid var(--divider); }
+.footer .grow { flex: 1; min-width: 0; color: var(--text-dim); font-size: 11px; }
+
+/* status colours for text and small badges */
+.error { color: var(--error); }  .warning { color: var(--warning); }  .success { color: var(--success); }

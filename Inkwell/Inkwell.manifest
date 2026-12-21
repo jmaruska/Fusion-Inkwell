@@ -1,0 +1,11 @@
+{
+    "autodeskProduct": "Fusion360",
+    "type": "addin",
+    "author": "Joshua Maruska",
+    "description": {
+        "": "Inkwell: illustration renders of the current view via headless Blender: true AO, toon lines, flat or Fusion colour, highlights, PSD layers"
+    },
+    "version": "0.1.0",
+    "runOnStartup": false,
+    "supportedOS": "windows|mac"
+}
