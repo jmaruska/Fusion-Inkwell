@@ -125,3 +125,5 @@ input[type=checkbox]:indeterminate::after { content: ''; width: 6px; height: 0; 
 .prop[hidden], [hidden] { display: none !important; }
 #lookDeleteNote { color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #customHeight { white-space: nowrap; }
+/* a button that needs more than the number column: spans slider + number columns, right aligned */
+.prop > button.span-end { grid-column: 2 / 4; justify-self: end; white-space: nowrap; }

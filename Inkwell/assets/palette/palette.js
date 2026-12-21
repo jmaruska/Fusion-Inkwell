@@ -19,6 +19,7 @@ window.fusionJavaScriptHandler = {
       else if (action === 'busy') setBusy(d.busy);
       else if (action === 'progress') setProgress(d.frac, d.label);
       else if (action === 'paletteClosed') closed = true;
+      else if (action === 'docFlags') setDocFlags(d);
       else if (action === 'viewport') { prefs.viewportSize = d.size; showCustomHeight(); }
       else if (action === 'colorPicked') { prefs[d.key] = d.value; paintSwatches(); if (typeof syncLook === 'function') syncLook(); }     // go quiet until the next 'state'
     } catch (e) { console.error(e); }
@@ -69,12 +70,23 @@ function applyState(s) {
   toggleFusion();
   const doc = s.doc || {};
   document.getElementById('docName').textContent = doc.hasDesign ? doc.doc : 'No active design';
-  document.getElementById('stale').hidden = !doc.stale;
-  document.getElementById('btnCamera').title = doc.exported
-    ? (doc.stale ? 'The model changed: this renders the previous geometry' : 'Re-render the last export from the current view')
-    : 'No export yet: this does a full render';
+  setDocFlags(doc);
   setBusy(!!s.busy);
   renderTree(doc.tree);
+}
+
+// Render or Update: whichever is the right click right now is the solid (primary) button. Update
+// when there's an export and the model hasn't changed since; Render otherwise.
+function setDocFlags(doc) {
+  document.getElementById('stale').hidden = !doc.stale;
+  const upd = !!doc.exported && !doc.stale;
+  const bU = document.getElementById('btnCamera'), bR = document.getElementById('btnFull');
+  bU.className = upd ? 'btn-solid' : 'btn-outline';
+  bR.className = upd ? 'btn-outline' : 'btn-solid';
+  bU.title = doc.exported
+    ? (doc.stale ? 'The model changed: this renders the previous geometry' : 'Re-render the last export from the current view (the model is unchanged)')
+    : 'No export yet: this does a full render';
+  bR.title = doc.stale ? 'The model changed since the last export: export and render' : 'Export the model and render';
 }
 
 function renderTree(t) {
@@ -351,3 +363,7 @@ document.documentElement.addEventListener('mouseleave', () => send('selGuard', {
 window.addEventListener('blur', () => send('selGuard', { on: false }));
 
 document.getElementById('btnPullLook').onclick = () => send('pullLook');
+
+// cursor coming to the palette: re-check whether the model changed since the export, so the
+// primary button is right when you click (geometry edits don't change the tree the poll watches)
+document.documentElement.addEventListener('mouseenter', () => send('docFlags'));

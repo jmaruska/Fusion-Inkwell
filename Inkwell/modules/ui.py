@@ -67,6 +67,21 @@ def doc_state():
             'stale': last is not None and last != model.signature(des)}
 
 
+def _send_doc_flags():
+    """Just the export / changed state (cheap: no tree), for the Render / Update emphasis."""
+    try:
+        des = model.active_design()
+        if not des:
+            return
+        cdir = prefs.cache_dir(app.activeDocument)
+        sig_path = os.path.join(cdir, 'signature.txt')
+        last = open(sig_path).read() if os.path.exists(sig_path) else None
+        send('docFlags', {'exported': last is not None and os.path.exists(os.path.join(cdir, 'scene.blend')),
+                          'stale': last is not None and last != model.signature(des)})
+    except Exception:
+        log.debug('doc flags skipped')
+
+
 def push_all():
     global _tree_sig
     des = model.active_design()
@@ -430,7 +445,7 @@ PULL_JSX = r"""(function () {
 })();"""
 
 PULL_MAP = {'Shadow - Multiply': 'blendMultiply', 'Shadow - Linear Burn': 'blendLinearBurn',
-            'Shadow - Color Burn': 'blendColorBurn'}
+            'Shadow - Color Burn': 'blendColorBurn', 'Flat color': 'flatMix'}
 PULL_SCALED = {'Toon lines': 'lineOpacity', 'Bold outlines': 'boldOpacity',
                'Assembly stroke': 'assemblyOpacity', 'Highlight': 'highlightOpacity'}
 
@@ -689,6 +704,7 @@ ACTIONS = {
     'setFlag': _on_set_flag,
     'setPref': _on_set_pref,
     'pullLook': lambda d: pull_look(),
+    'docFlags': lambda d: _send_doc_flags(),
     'selSnapshot': lambda d: snapshot_selection(),
     'selGuard': lambda d: selguard.set_hover(d.get('on')),
     'pickColor': _on_pick_color,
@@ -804,6 +820,7 @@ class _Poll(adsk.core.CustomEventHandler):
             if sig != _tree_sig:
                 _tree_sig = sig
                 send('tree', {'tree': model.tree(des)})
+                _send_doc_flags()
         except Exception:
             log.debug('tree poll skipped')               # e.g. mid-recompute; next tick retries
 

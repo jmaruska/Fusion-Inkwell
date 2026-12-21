@@ -836,6 +836,12 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
         raw = np.stack([ch['npr_albedo.R'], ch['npr_albedo.G'], ch['npr_albedo.B']], -1)
         alb = to_srgb(np.clip(raw / np.maximum(Bacov, 1e-4), 0, 1))   # AOV colour is coverage-weighted at edges
         Ba = alb * Bacov + (1 - Bacov)
+    if LAYERS is not None and B is not None and Ba is not None:
+        # Fusion colour with the flat colour as its own layer above it: Flat color % is that
+        # layer's opacity (a Normal layer at k over Fusion = the mix below), so it can be tuned in
+        # Photoshop and pulled back
+        LAYERS['fusion'] = (np.clip((B - (1 - Bcov)) / np.maximum(Bcov, 1e-6), 0, 1), Bcov[..., 0])
+        LAYERS['flat'] = (np.clip((Ba - (1 - Bacov)) / np.maximum(Bacov, 1e-6), 0, 1), Bacov[..., 0])
     if B is None:
         B, Bcov = Ba, Bacov
     elif Ba is not None and float(job.get('flatMix', 0)) > 0:
@@ -843,7 +849,7 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
         k = min(1.0, float(job.get('flatMix', 0)))
         B = B * (1 - k) + Ba * k
         Bcov = np.maximum(Bcov, Bacov)
-    if LAYERS is not None and B is not None:
+    if LAYERS is not None and B is not None and 'fusion' not in LAYERS:
         LAYERS['color'] = (np.clip((B - (1 - Bcov)) / np.maximum(Bcov, 1e-6), 0, 1), Bcov[..., 0])
     if B is not None:
         # our layer over white too: where it's empty (background, translucent parts left out) it must
@@ -995,6 +1001,8 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
 def psd_stack():
     w = job.get('blendMix') or {}
     return [('Color', 'color', 'NORMAL', 100, True),
+            ('Fusion shading', 'fusion', 'NORMAL', 100, True),        # Fusion colour source:
+            ('Flat color', 'flat', 'NORMAL', round(100 * float(job.get('flatMix', 0))), True),   # these two
             ('Shadow - Multiply', 'shadow', 'MULTIPLY', round(100 * float(w.get('multiply', 0))), True),
             ('Shadow - Linear Burn', 'shadow', 'LINEARBURN', round(100 * float(w.get('linearBurn', 0))), True),
             ('Shadow - Color Burn', 'shadow', 'COLORBURN', round(100 * float(w.get('colorBurn', 0))), True),
