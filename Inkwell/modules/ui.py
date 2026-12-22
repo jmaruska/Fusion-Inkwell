@@ -4,7 +4,7 @@ cleanup-first run, every notify logged, one guarded sender, footer Close, fixed 
 remembered position, blank-on-show nudge, theme follows Fusion."""
 import adsk.core, adsk.fusion, os, json, time, subprocess, sys, re, shutil, threading
 
-from . import model, exporter, prefs, job, log, frame, selguard
+from . import model, exporter, prefs, job, log, frame, selguard, psdread
 
 app = adsk.core.Application.get()
 ui = app.userInterface
@@ -375,7 +375,7 @@ def _launch(des, doc, p, mode, cdir, blend, blender, w, h, fusion_img, export_ms
     out = os.path.join(outdir, '%s %s.png' % (safe, time.strftime('%Y-%m-%d %H%M%S')))
     jobdata = {'mode': mode, 'bin': os.path.join(cdir, 'scene.bin'), 'scene': os.path.join(cdir, 'scene.json'),
                'camera': os.path.join(cdir, 'camera.json'), 'blend': blend, 'out': out,
-               'width': w, 'height': h, 'cropH': frame.crop(p)[2], 'viewAspect': app.activeViewport.height / float(app.activeViewport.width), 'samples': 256 if p.get('quality') == 'final' else 48, 'denoise': bool(p.get('denoise', True)), 'smoothMeshes': bool(p.get('smoothMeshes', True)), 'glowPx': p['glowPx'], 'glowStrength': p['glowStrength'] / 100.0, 'fusionImage': fusion_img, 'psd': p.get('outputFormat') == 'psd', 'openWhenDone': bool(p.get('openWhenDone')), 'flatMix': p['flatMix'] / 100.0,
+               'width': w, 'height': h, 'cropH': frame.crop(p)[2], 'viewAspect': app.activeViewport.height / float(app.activeViewport.width), 'samples': 256 if p.get('quality') == 'final' else 48, 'denoise': bool(p.get('denoise', True)), 'smoothMeshes': bool(p.get('smoothMeshes', True)), 'glowPx': p['glowPx'], 'glowStrength': p['glowStrength'] / 100.0, 'fusionImage': fusion_img, 'psd': p.get('outputFormat') == 'psd', 'look': {k: p[k] for k in prefs.LOOK}, 'openWhenDone': bool(p.get('openWhenDone')), 'flatMix': p['flatMix'] / 100.0,
                'blendMix': {'multiply': p['blendMultiply'] / 100.0, 'linearBurn': p['blendLinearBurn'] / 100.0,
                          'colorBurn': p['blendColorBurn'] / 100.0}, 'shadowTint': p['shadowTint'], 'shadowLocal': p['shadowLocal'] / 100.0, 'shadowHueShift': p['shadowHueShift'],
                'detailPx': p['detailPx'], 'lineColor': p['lineColor'], 'lineOpacity': p['lineOpacity'] / 100.0, 'intersections': p['intersections'], 'silhouetteWeight': p['silhouetteWeight'],
@@ -404,84 +404,168 @@ PS_ID = 'com.adobe.Photoshop'
 PS_DONE_ID = 'jm_InkwellPhotoshop'
 
 
-def _photoshop(jsx_path=None, code=None, timeout=300):
-    """Run a script in Photoshop (macOS); returns (ok, stdout or error)."""
-    if sys.platform != 'darwin':
-        return False, 'Photoshop scripting from Inkwell is macOS only for now'
-    # A script FILE runs through $.evalFile inside a JavaScript string: Photoshop 2026 refuses
-    # `do javascript <file alias>` (error 8800, 'functionality not available'), and a `POSIX file`
-    # inside the tell block is sent to Photoshop, which can't resolve it (-1728). The wrapper also
-    # returns the script's own error and line instead of Photoshop's generic one. (2026-12-21)
-    if jsx_path:
-        code = ("try { $.evalFile(File('%s')); 'ok' } catch (e) { 'ERR line ' + e.line + ': ' + e.message }"
-                % jsx_path.replace('\\', '/').replace("'", "\\'"))
-    lines = ['tell application id "%s" to do javascript "%s"'
-             % (PS_ID, code.replace('\\', '\\\\').replace('"', '\\"'))]
-    args = ['osascript']
-    for l in lines:
-        args += ['-e', l]
-    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    out = r.stdout.strip()
-    if r.returncode != 0:
-        return False, r.stderr.strip()
-    if out.startswith('ERR line'):
-        return False, out
-    return True, out
+def _photoshop(code, timeout=60):
+    """Run JavaScript in Photoshop (macOS); returns (ok, result or error)."""
+    src = 'tell application id "%s" to do javascript "%s"' % (PS_ID, code.replace('\\', '\\\\').replace('"', '\\"'))
+    r = subprocess.run(['osascript', '-e', src], capture_output=True, text=True, timeout=timeout)
+    return r.returncode == 0, (r.stdout if r.returncode == 0 else r.stderr).strip()
 
 
-# Pull look: the active Photoshop document's layer opacities back into Inkwell's settings
+# Pull look: the look of an Inkwell PSD back into the settings. From the front Photoshop document
+# (unsaved changes included), or from a PSD file when there isn't one or the user picks a file.
+# Every layer's opacity, visibility and Solid Color fill, as psdread.read() returns them.
+# One line when sent: no // comments in here.
 PULL_JSX = r"""(function () {
-  var d = app.activeDocument, r = {path: '', layers: {}}, baked = 'null';
-  try { r.path = d.fullName.fsName; } catch (e) {}
-  try { var ins = d.info.instructions; if (ins.indexOf('Inkwell {') == 0) baked = ins.substring(8); else if (ins.indexOf('NPRender {') == 0) baked = ins.substring(9); } catch (e) {}
-  for (var i = 0; i < d.artLayers.length; i++) {
-    var l = d.artLayers[i];
-    r.layers[l.name] = l.visible ? l.opacity : 0;
+  if (app.documents.length == 0) return 'null';
+  var S = stringIDToTypeID, d = app.activeDocument, path = '', ins = '', out = [];
+  function q(t) { return '"' + String(t).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n\t]/g, ' ') + '"'; }
+  function fill(l) {
+    try {
+      if (l.kind != LayerKind.SOLIDFILL) return 'null';
+      var ref = new ActionReference(); ref.putIdentifier(charIDToTypeID('Lyr '), l.id);
+      var c = executeActionGet(ref).getList(S('adjustment')).getObjectValue(0).getObjectValue(S('color'));
+      var sc = new SolidColor();
+      if (c.hasKey(S('red'))) { sc.rgb.red = c.getDouble(S('red')); sc.rgb.green = c.getDouble(S('grain')); sc.rgb.blue = c.getDouble(S('blue')); }
+      else if (c.hasKey(S('hue'))) { sc.hsb.hue = c.getUnitDoubleValue(S('hue')); sc.hsb.saturation = c.getDouble(S('saturation')); sc.hsb.brightness = c.getDouble(S('brightness')); }
+      else return 'null';
+      return q('#' + String(sc.rgb.hexValue).toLowerCase());
+    } catch (e) { return 'null'; }
   }
-  var s = '{"path":' + '"' + r.path.replace(/\\/g, '/').replace(/"/g, '') + '","layers":{';
-  var first = true;
-  for (var k in r.layers) { s += (first ? '' : ',') + '"' + k.replace(/"/g, '') + '":' + r.layers[k]; first = false; }
-  return s + '},"baked":' + baked + '}';
+  function walk(p) {
+    for (var i = 0; i < p.layers.length; i++) {
+      var l = p.layers[i];
+      if (l.typename == 'LayerSet') walk(l);
+      else out.push(q(l.name) + ':{"opacity":' + l.opacity + ',"visible":' + (l.visible ? 'true' : 'false') + ',"color":' + fill(l) + '}');
+    }
+  }
+  try { path = d.fullName.fsName; } catch (e) { path = d.name; }
+  try { ins = d.info.instructions; } catch (e) {}
+  walk(d);
+  return '{"path":' + q(path) + ',"instructions":' + q(ins) + ',"layers":{' + out.join(',') + '}}';
 })();"""
 
-PULL_MAP = {'Shadow - Multiply': 'blendMultiply', 'Shadow - Linear Burn': 'blendLinearBurn',
-            'Shadow - Color Burn': 'blendColorBurn', 'Flat color': 'flatMix'}
-PULL_SCALED = {'Toon lines': 'lineOpacity', 'Bold outlines': 'boldOpacity',
-               'Assembly stroke': 'assemblyOpacity', 'Highlight': 'highlightOpacity'}
+# layer -> (opacity setting, colour setting, the switch that hiding the layer turns off)
+PULL_LAYERS = {'Flat color': ('flatMix', None, None),
+               'Shadow - Multiply': ('blendMultiply', None, None),
+               'Shadow - Linear Burn': ('blendLinearBurn', None, None),
+               'Shadow - Color Burn': ('blendColorBurn', None, None),
+               'Highlight': ('highlightOpacity', 'highlightColor', 'highlight'),
+               'Toon lines': ('lineOpacity', 'lineColor', None),
+               'Bold outlines': ('boldOpacity', 'boldColor', None),
+               'Assembly stroke': ('assemblyOpacity', 'assemblyColor', 'assemblyStroke')}
+# opacities that older PSDs carry in the layer pixels
+PULL_BAKED = ('highlightOpacity', 'lineOpacity', 'boldOpacity', 'assemblyOpacity')
 
 
-def pull_look():
+def _look_from(r):
+    """Settings from a read PSD ({layers, instructions}), or None when it isn't an Inkwell one."""
+    layers = (r or {}).get('layers') or {}
+    stored = {}
+    m = re.match(r'(?:Inkwell|NPRender) (\{.*\})\s*$', (r or {}).get('instructions') or '', re.S)
+    if m:
+        try:
+            stored = json.loads(m.group(1))
+        except ValueError:
+            log.warn('the settings stored in the PSD could not be read: layers only')
+    if not m and not any(k.startswith('Shadow - ') for k in layers):
+        return None
+    look = stored.get('look') if isinstance(stored.get('look'), dict) else None
+    out = {k: v for k, v in (look or {}).items() if k in prefs.LOOK}
+    for name, (okey, ckey, switch) in PULL_LAYERS.items():
+        L = layers.get(name)
+        if not L:
+            continue
+        op = float(L['opacity']) if L['visible'] else 0.0
+        if switch and not L['visible']:
+            out[switch] = False                       # hidden = off; its opacity stays for next time
+        elif look is None:
+            out[okey] = float(round(op * (float(stored.get(okey, 1.0)) if okey in PULL_BAKED else 1.0)))
+        elif abs(op - min(100.0, float(look.get(okey, 100.0)))) > 0.3:
+            out[okey] = float(round(op))              # only if it was moved: PSDs store 256 steps
+        if ckey and L.get('color'):
+            out[ckey] = L['color']
+    glow = layers.get('Emissive glow')
+    if glow and look:
+        if not glow['visible']:
+            out['glowPx'] = 0.0
+        elif glow['opacity'] < 99.7:                  # the glow layer is drawn at its strength
+            out['glowStrength'] = float(round(float(look.get('glowStrength', 60.0)) * glow['opacity'] / 100.0))
+    return out or None
+
+
+def _apply_look(look, source):
+    for k, v in look.items():
+        prefs.set_value(k, v)
+    push_all()
+    log.info('pulled %d settings from %s' % (len(look), source))
+    status('Pulled the look from %s' % os.path.basename(source or 'Photoshop'), 'success')
+
+
+def pull_look(pick=False):
+    """pick: go straight to the file dialog. The dialog opens from the custom event, not from the
+    palette's own message handler."""
+    def fire(**d):
+        app.fireCustomEvent(PS_DONE_ID + 'Pull', json.dumps(d))
+
     def work():
-        ok, msg = _photoshop(code=PULL_JSX.replace('\n', ' '), timeout=60)
-        app.fireCustomEvent(PS_DONE_ID + 'Pull', json.dumps({'ok': ok, 'msg': msg}))
-    status('Reading the look from Photoshop...')
-    threading.Thread(target=work, daemon=True, name='InkwellPull').start()
+        try:
+            r = subprocess.run(['osascript', '-e', 'application id "%s" is running' % PS_ID],
+                               capture_output=True, text=True, timeout=20)      # doesn't launch it
+            if r.stdout.strip() != 'true':
+                return fire(pick='Photoshop is not running')
+            ok, msg = _photoshop(code=PULL_JSX.replace('\n', ' '), timeout=60)
+            if not ok:
+                return fire(pick='Photoshop could not be read (%s)' % msg[-120:])
+            d = json.loads(msg)
+            if d is None:
+                return fire(pick='No document is open in Photoshop')
+            fire(doc=d)
+        except Exception as e:
+            fire(pick='Photoshop could not be read (%r)' % e)
+
+    if pick or sys.platform != 'darwin':
+        fire(pick='')
+    else:
+        status('Reading the look from Photoshop...')
+        threading.Thread(target=work, daemon=True, name='InkwellPull').start()
+
+
+def _pick_psd(why):
+    status((why + ': pick a PSD.') if why else 'Pick an Inkwell PSD.')
+    dlg = ui.createFileDialog()
+    dlg.title = 'Pull look from an Inkwell PSD'
+    dlg.filter = 'Photoshop (*.psd)'
+    dlg.isMultiSelectEnabled = False
+    d = os.path.expanduser(prefs.load()['outputDir'])
+    if os.path.isdir(d):
+        dlg.initialDirectory = d
+    if dlg.showOpen() != adsk.core.DialogResults.DialogOK:
+        status('')
+        return
+    path = dlg.filename
+    try:
+        look = _look_from(psdread.read(path))
+    except Exception:
+        log.error('reading %s failed' % path)
+        status('Could not read %s: see the Text Commands window.' % os.path.basename(path), 'error')
+        return
+    if look:
+        _apply_look(look, path)
+    else:
+        status('%s has no Inkwell layers.' % os.path.basename(path), 'warning')
 
 
 class _PullDone(adsk.core.CustomEventHandler):
     def notify(self, args):
         try:
             d = json.loads(args.additionalInfo)
-            if not d['ok']:
-                status('Could not read Photoshop: %s' % d['msg'][-160:], 'error'); return
-            r = json.loads(d['msg'])
-            layers = r.get('layers', {})
-            baked = r.get('baked') or {}                 # saved in the PSD's File Info
-            spec = os.path.splitext(r.get('path', ''))[0] + '_layers/layers.json'
-            if not baked and os.path.exists(spec):
-                baked = json.load(open(spec)).get('baked', {})
-            n = 0
-            for lname, key in PULL_MAP.items():
-                if lname in layers:
-                    prefs.set_value(key, float(round(float(layers[lname])))); n += 1   # PS stores 8-bit: 10.196 -> 10
-            for lname, key in PULL_SCALED.items():
-                if lname in layers:          # the layer's pixels already carry the opacity it was rendered at
-                    prefs.set_value(key, round(100.0 * float(baked.get(key, 1.0)) * float(layers[lname]) / 100.0, 1)); n += 1
-            if n == 0:
-                status('No Inkwell layers in the active Photoshop document.', 'warning')
-            else:
-                status('Pulled %d settings from %s' % (n, os.path.basename(r.get('path') or 'Photoshop')), 'success')
-            push_all()
+            if 'doc' in d:
+                look = _look_from(d['doc'])
+                if look:
+                    _apply_look(look, d['doc'].get('path'))
+                    return
+                d = {'pick': 'The front Photoshop document is not an Inkwell PSD'}
+            _pick_psd(d.get('pick') or '')
         except Exception:
             log.error('pull look failed')
             status('Pull look failed: see the Text Commands window.', 'error')
@@ -703,7 +787,7 @@ ACTIONS = {
     'refresh': lambda d: push_all(),
     'setFlag': _on_set_flag,
     'setPref': _on_set_pref,
-    'pullLook': lambda d: pull_look(),
+    'pullLook': lambda d: pull_look(bool(d.get('pick'))),
     'docFlags': lambda d: _send_doc_flags(),
     'selSnapshot': lambda d: snapshot_selection(),
     'selGuard': lambda d: selguard.set_hover(d.get('on')),

@@ -9,7 +9,7 @@ Made for technical and product illustration, slide-ready cutouts and inputs for 
 post-processing. (Formerly *NPRender*.)
 
 ## Requirements
-- Autodesk Fusion (Mac or Windows; Photoshop's *Pull look* and the native color picker are Mac only)
+- Autodesk Fusion (Mac or Windows; *Pull look* from an open Photoshop document and the native color picker are Mac only)
 - Blender 5.x (auto-detected in `/Applications` or `C:\Program Files\Blender Foundation`; set a path in Output > Settings otherwise).
   The first render with a new Blender version takes a few minutes while Blender prepares its GPU kernels.
 - Optional, Mac: Xcode Command Line Tools for the fast native color picker (built automatically); Photoshop for *Pull look*
@@ -33,7 +33,7 @@ Six tabs. The middle four match the per-part checkboxes on the Parts tab.
 | **Parts** | The assembly tree with Toon / AO / Color / Bold checkboxes per component (the column headers jump to each tab). |
 | **Toon** | Detail line width, silhouette weight (× heavier outlines), line color and opacity, intersection lines, crease angle; Fusion's visible edges (Fusion color source). |
 | **AO** | Exposure, key light, AO strength, bounce light, mesh smoothing; ground shadow (auto or fixed height, ground bounce). |
-| **Color** | Source: **Flat** appearance colors or **Fusion**'s shaded viewport, with *Flat color %* to mix the two. Looks (built-in and saved presets), shadow blend (Multiply / Linear Burn / Color Burn mix), shadow tint, local color and hue shift, the key-light **highlight** (size, softness, opacity, color), emissive glow. *Pull look* reads opacities back from the Photoshop document. |
+| **Color** | Source: **Flat** appearance colors or **Fusion**'s shaded viewport, with *Flat color %* to mix the two. Looks (built-in and saved presets), shadow blend (Multiply / Linear Burn / Color Burn mix), shadow tint, local color and hue shift, the key-light **highlight** (size, softness, opacity, color), emissive glow. *Pull look* brings the look of an Inkwell PSD back (see PSD layers). |
 | **Bold** | Bold outline width, color and opacity; the assembly stroke (outside outline of everything) with its own width, color and opacity. |
 | **Output** | Aspect (Viewport, 16:9, 3:2, 4:3, 1:1, 4:5, 9:16: the viewport dims what's outside the frame), size (viewport × scale or custom width), format (PNG or PNG + PSD layers), background, samples, denoise; output folder, open when done, Blender path, mesh cache. |
 
@@ -54,7 +54,16 @@ Bottom to top: Background, Color, Shadow - Multiply, Shadow - Linear Burn, Shado
 blend mix values as opacities), Highlight, Emissive glow, Emissive, Toon lines, Translucent lines,
 Bold outlines, Assembly stroke, and a hidden *Inkwell composite (reference)*. Photoshop stacks the
 three shadow modes where Inkwell mixes them side by side; the results match within about 0.1%.
-Tune the opacities visually, then **Pull look** (Color tab) brings them back as settings.
+With the Fusion color source, Color is two layers: Fusion shading and Flat color.
+
+Highlight, lines, outlines and the assembly stroke are **Solid Color fill layers** with a mask:
+double-click the swatch to recolor them. The PSD also stores Inkwell's look settings (File Info >
+Instructions).
+
+**Pull look** (Color tab) restores that stored look, plus any opacities, fill colors and visibility
+you changed in Photoshop. It reads the front Photoshop document, unsaved changes included; if there
+isn't one it asks for a file, and the folder button always does. Files are read directly, without
+Photoshop. Not read back: Color Overlay effects, adjustment layers and painted changes.
 
 ## How it works
 - `modules/exporter.py` tessellates visible bodies (Fusion's own mesher, 20° normal deviation), mesh
@@ -86,7 +95,7 @@ Settings, looks and caches live in `~/Library/Application Support/Autodesk/Inkwe
   Inkwell/
     Inkwell.py, Inkwell.manifest   entry point: starts and stops modules/
     modules/    the add-in (Python, runs in Fusion): ui.py owns the command, palette and jobs;
-                model, exporter, prefs, job, frame (framing overlay), selguard, log
+                model, exporter, prefs, job, frame (framing overlay), psdread, selguard, log
     blender/    runs inside Blender: render.py (scene, render, composite), psdwriter.py
     assets/     palette/ (the HTML page; weave.css holds every color token), icons/
     native/     colorpicker.swift (macOS color panel helper, built on first run)

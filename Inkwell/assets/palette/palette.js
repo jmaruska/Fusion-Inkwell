@@ -363,6 +363,7 @@ document.documentElement.addEventListener('mouseleave', () => send('selGuard', {
 window.addEventListener('blur', () => send('selGuard', { on: false }));
 
 document.getElementById('btnPullLook').onclick = () => send('pullLook');
+document.getElementById('btnPullFile').onclick = () => send('pullLook', { pick: true });
 
 // cursor coming to the palette: re-check whether the model changed since the export, so the
 // primary button is right when you click (geometry edits don't change the tree the poll watches)

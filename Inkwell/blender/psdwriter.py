@@ -1,5 +1,5 @@
-"""Minimal layered PSD writer (8-bit RGB, RLE): names, blend modes, opacity, visibility, IPTC
-special instructions. Spec: Adobe Photoshop File Formats Specification."""
+"""Minimal layered PSD writer (8-bit RGB, RLE): names, blend modes, opacity, visibility, Solid
+Color fill layers with masks, and File Info instructions (XMP). Spec: Adobe Photoshop File Formats Specification."""
 import struct, numpy as np
 
 BLEND = {'NORMAL': b'norm', 'MULTIPLY': b'mul ', 'LINEARBURN': b'lbrn', 'COLORBURN': b'idiv',
@@ -57,11 +57,27 @@ def _pascal(name, pad):
     return s
 
 
-def _iptc_instructions(text):
-    t = text.encode('utf-8')[:2000]
-    rec = b'\x1c\x02\x00' + struct.pack('>H', 2) + b'\x00\x04'           # record version 4
-    rec += b'\x1c\x02\x28' + struct.pack('>H', len(t)) + t                  # 2:40 special instructions
-    return rec
+def _xmp_instructions(text):
+    """XMP packet with File Info > Instructions. XMP rather than IPTC: it has no length limit, and
+    the full look is ~1 KB of JSON."""
+    t = (text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
+    return ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+            '<photoshop:Instructions>' + t + '</photoshop:Instructions>'
+            '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>').encode('utf-8')
+
+
+def _solid_colour(rgb):
+    """'SoCo' block: a Solid Color fill layer's colour (0-255 floats), as an action descriptor."""
+    key = lambda k: struct.pack('>I', 0) + k                       # length 0 = a 4-byte ID follows
+    empty = struct.pack('>IH', 1, 0)                                # unicode string: just the terminator
+    d = struct.pack('>I', 16) + empty + key(b'null') + struct.pack('>I', 1)
+    d += key(b'Clr ') + b'Objc' + empty + key(b'RGBC') + struct.pack('>I', 3)
+    for k, v in zip((b'Rd  ', b'Grn ', b'Bl  '), rgb):
+        d += key(k) + b'doub' + struct.pack('>d', float(v))
+    d += b'\0' * (-len(d) % 4)
+    return b'8BIMSoCo' + struct.pack('>I', len(d)) + d
 
 
 def _resource(rid, data):
@@ -70,30 +86,38 @@ def _resource(rid, data):
 
 
 def write_psd(path, width, height, layers, merged, instructions=None):
-    """layers: bottom first, each dict(name, rgba uint8 HxWx4, mode, opacity 0-100, visible).
+    """layers: bottom first, each dict(name, mode, opacity 0-100, visible) plus either
+    rgba (uint8 HxWx4), or fill (r, g, b 0-255) + mask (uint8 HxW): a Solid Color fill layer,
+    recoloured in Photoshop by double-clicking its swatch.
     merged: HxWx3 or HxWx4 uint8, the flattened image apps without layer support show."""
     W, H = width, height
     mch = merged.shape[2]
     out = bytearray()
     out += b'8BPS' + struct.pack('>H', 1) + b'\0' * 6 + struct.pack('>HIIHH', mch, H, W, 8, 3)
     out += struct.pack('>I', 0)                                             # colour mode data
-    res = _resource(1028, _iptc_instructions(instructions)) if instructions else b''
+    res = _resource(1060, _xmp_instructions(instructions)) if instructions else b''
     out += struct.pack('>I', len(res)) + res
     # ---- layers
     recs, chdata = bytearray(), bytearray()
     for L in layers:
-        px = L['rgba']
-        enc = []
-        for cid, idx in ((-1, 3), (0, 0), (1, 1), (2, 2)):
-            counts, data = _rle_channel(np.ascontiguousarray(px[..., idx]))
-            blob = struct.pack('>H', 1) + struct.pack('>%dH' % H, *counts) + data
-            enc.append((cid, blob))
-        recs += struct.pack('>iiii', 0, 0, H, W) + struct.pack('>H', 4)
+        def blob_of(ch):
+            counts, data = _rle_channel(np.ascontiguousarray(ch))
+            return struct.pack('>H', 1) + struct.pack('>%dH' % H, *counts) + data
+        fill = L.get('fill')
+        if fill is None:
+            enc = [(cid, blob_of(L['rgba'][..., idx])) for cid, idx in ((-1, 3), (0, 0), (1, 1), (2, 2))]
+            rect, maskrec, extra_blocks = (0, 0, H, W), struct.pack('>I', 0), b''
+        else:                                    # no pixels of its own: an empty rect, and the mask (-2)
+            enc = [(cid, struct.pack('>H', 0)) for cid in (-1, 0, 1, 2)] + [(-2, blob_of(L['mask']))]
+            rect = (0, 0, 0, 0)
+            maskrec = struct.pack('>IiiiiBBH', 20, 0, 0, H, W, 0, 0, 0)
+            extra_blocks = _solid_colour(fill)
+        recs += struct.pack('>iiii', *rect) + struct.pack('>H', len(enc))
         for cid, blob in enc:
             recs += struct.pack('>hI', cid, len(blob))
         flags = 0x02 if not L.get('visible', True) else 0x00               # bit 1 set = hidden
         recs += b'8BIM' + BLEND[L.get('mode', 'NORMAL')]
-        recs += struct.pack('>BBBB', int(round(255 * L.get('opacity', 100) / 100.0)), 0, flags, 0)
+        recs += struct.pack('>BBBB', max(0, min(255, int(round(255 * L.get('opacity', 100) / 100.0)))), 0, flags, 0)
         name = _pascal(L['name'], 4)
         uni = L['name'].encode('utf-16-be')
         luni = struct.pack('>I', len(L['name'])) + uni
@@ -102,8 +126,8 @@ def write_psd(path, width, height, layers, merged, instructions=None):
         # 'iOpa' (fill opacity 100%): without it Photoshop reads the record's opacity as FILL for
         # Color Burn (a legacy rule), so a 10% Color Burn layer opened at opacity 100 / fill 10.
         iopa = b'8BIMiOpa' + struct.pack('>I', 4) + bytes([255, 0, 0, 0])
-        extra = (struct.pack('>I', 0) + struct.pack('>I', 0) + name + b'8BIMluni' + struct.pack('>I', len(luni)) + luni
-                 + iopa)
+        extra = (maskrec + struct.pack('>I', 0) + name + b'8BIMluni' + struct.pack('>I', len(luni)) + luni
+                 + iopa + extra_blocks)
         recs += struct.pack('>I', len(extra)) + extra
         for cid, blob in enc:
             chdata += blob

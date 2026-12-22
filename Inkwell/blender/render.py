@@ -871,12 +871,13 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
         soft = max(0.0, min(0.95, float(job.get('highlightSoft', 0.3))))
         lo, hi = math.cos(size * (1 + soft)), math.cos(size * (1 - soft))
         t = np.clip((nh - lo) / max(hi - lo, 1e-6), 0, 1)
-        hm = (t * t * (3 - 2 * t)) * cov * float(job.get('highlightOpacity', 0.85))
+        hcov = (t * t * (3 - 2 * t)) * cov
+        hm = hcov * float(job.get('highlightOpacity', 0.85))
         hc = hex_srgb(job.get('highlightColor', '#ffffff'))
         hm = hm[..., None]
         rgb = rgb * (1 - hm) + hc * hm
         if LAYERS is not None:
-            LAYERS['highlight'] = (np.broadcast_to(hc, rgb.shape), hm[..., 0])
+            LAYERS['highlight'] = {'fill': hc, 'mask': hcov}
     em = next((v for k_, v in ch.items() if k_.split('.')[0] == 'npr_emit'), None)
     if em is not None and em.max() > 0:
         m = np.clip(em, 0, 1)[..., None]
@@ -903,13 +904,21 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
         if LAYERS is not None:
             LAYERS['emissive'] = (ec, m[..., 0])
         a = np.maximum(a, m)
+    lcol, lop = hex_srgb(job.get('lineColor')), float(job.get('lineOpacity', 1.0))
+    bcol, bop = hex_srgb(job.get('boldColor')), float(job.get('boldOpacity', 1.0))
     for name_, lines in (('lines', main_lines), ('glassLines', glass_lines)):   # Line Art strokes, on top
-        if LAYERS is not None and lines is not None and lines[0].shape == a.shape[:2]:
-            LAYERS[name_] = (lines[1], lines[0])
-        if lines is not None and lines[0].shape == a.shape[:2]:
-            gl = lines[0][..., None]
-            rgb = rgb * (1 - gl) + lines[1] * gl
-            a = np.maximum(a, gl)
+        if lines is None or lines[0].shape != a.shape[:2]:
+            continue
+        toon, bold = lines                                 # coverages; bold = single bold parts
+        wt, wb = (toon * lop)[..., None], (bold * bop)[..., None]
+        gl = np.clip(wt + wb, 0, 1)
+        rgb = rgb * (1 - gl) + lcol * wt + bcol * wb
+        a = np.maximum(a, gl)
+        if LAYERS is not None:
+            if toon.max() > 0:
+                LAYERS[name_] = {'fill': lcol, 'mask': toon}
+            if bold.max() > 0:
+                LAYERS['bold'] = {'fill': bcol, 'mask': bold}
     def aov(name):
         return next((v for k_, v in ch.items() if k_.split('.')[0] == name), None)
     obj = aov('npr_obj')
@@ -954,19 +963,15 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
         P = P * (1 - f / np.maximum(a0, 1e-6))[..., None] + ink * (f + fill)[..., None]
         a = (a0 + fill)[..., None]
         rgb = P / np.maximum(a, 1e-6)
-        inner = None
+        cov_ = d * (other + empty)                                # the stroke at 100%, for the PSD's mask
         if r_in > 0:                                              # inner half: on top of the group
-            inner = (cover * dilate(1 - cover, r_in) * op)[..., None]
+            icov = cover * dilate(1 - cover, r_in)
+            cov_ = cov_ + icov
+            inner = (icov * op)[..., None]
             rgb = rgb * (1 - inner) + ink * inner
         if LAYERS is not None and layer:
-            la_ = np.clip(f + fill + (inner[..., 0] if inner is not None else 0), 0, 1)
-            if layer in LAYERS:                                   # several bold groups: one layer
-                c0, a0_ = LAYERS[layer]
-                c_ = (c0 * a0_[..., None] * (1 - la_[..., None]) + ink * la_[..., None])
-                la_ = np.clip(a0_ + la_ * (1 - a0_), 0, 1)
-                LAYERS[layer] = (np.clip(c_ / np.maximum(la_, 1e-6)[..., None], 0, 1), la_)
-            else:
-                LAYERS[layer] = (np.broadcast_to(ink, rgb.shape), la_)
+            m0 = LAYERS[layer]['mask'] if layer in LAYERS else 0      # several bold outlines: one layer
+            LAYERS[layer] = {'fill': ink, 'mask': 1 - (1 - m0) * (1 - np.clip(cov_, 0, 1))}
 
     drawn = 0
     for g, key in enumerate(group_keys):
@@ -1000,26 +1005,28 @@ def composite(exr, out_path, group_keys, glass_lines=None, main_lines=None):
 # not exactly.
 def psd_stack():
     w = job.get('blendMix') or {}
+    pct = lambda k, d=1.0: 100.0 * float(job.get(k, d))
     return [('Color', 'color', 'NORMAL', 100, True),
             ('Fusion shading', 'fusion', 'NORMAL', 100, True),        # Fusion colour source:
             ('Flat color', 'flat', 'NORMAL', round(100 * float(job.get('flatMix', 0))), True),   # these two
             ('Shadow - Multiply', 'shadow', 'MULTIPLY', round(100 * float(w.get('multiply', 0))), True),
             ('Shadow - Linear Burn', 'shadow', 'LINEARBURN', round(100 * float(w.get('linearBurn', 0))), True),
             ('Shadow - Color Burn', 'shadow', 'COLORBURN', round(100 * float(w.get('colorBurn', 0))), True),
-            ('Highlight', 'highlight', 'NORMAL', 100, True),
+            ('Highlight', 'highlight', 'NORMAL', pct('highlightOpacity', 0.85), True),
             ('Emissive glow', 'glow', 'NORMAL', 100, True),
             ('Emissive', 'emissive', 'NORMAL', 100, True),
-            ('Toon lines', 'lines', 'NORMAL', 100, True),
-            ('Translucent lines', 'glassLines', 'NORMAL', 100, True),
-            ('Bold outlines', 'bold', 'NORMAL', 100, True),
-            ('Assembly stroke', 'assembly', 'NORMAL', 100, True),
+            ('Toon lines', 'lines', 'NORMAL', pct('lineOpacity'), True),
+            ('Translucent lines', 'glassLines', 'NORMAL', pct('lineOpacity'), True),
+            ('Bold outlines', 'bold', 'NORMAL', pct('boldOpacity'), True),
+            ('Assembly stroke', 'assembly', 'NORMAL', pct('assemblyOpacity'), True),
             ('Inkwell composite (reference)', 'reference', 'NORMAL', 100, False)]
 
 
 def write_layers(out_path, final_img):
     """<name>.psd beside the PNG: every layer with its name, blend mode, opacity and visibility,
-    written directly (blender/psdwriter.py; no Photoshop needed). The opacities baked into the
-    layer pixels go into File Info (IPTC Special Instructions) for Pull look."""
+    written directly (blender/psdwriter.py; no Photoshop needed). Lines, outlines and highlight are
+    Solid Color fill layers, so their colours stay live. The whole look (Inkwell's settings) goes
+    into File Info > Instructions for Pull look."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import psdwriter
     LAYERS['reference'] = (final_img[..., :3] / 255.0, final_img[..., 3] / 255.0)
@@ -1032,17 +1039,26 @@ def write_layers(out_path, final_img):
     for name, key, mode, op, vis in psd_stack():
         if key not in LAYERS:
             continue
+        if isinstance(LAYERS[key], dict):                  # one live colour: a Solid Color fill + mask
+            L_ = LAYERS[key]
+            stack.append({'name': name, 'mode': mode, 'opacity': op, 'visible': vis,
+                          'fill': [float(c) * 255 for c in L_['fill']],
+                          'mask': (np.clip(L_['mask'], 0, 1) * 255 + 0.5).astype(np.uint8)})
+            continue
         if key not in cache:
             rgb, al = LAYERS[key]
             al = np.ones((H, W), np.float32) if al is None else al
             cache[key] = (np.clip(np.concatenate([np.asarray(rgb, np.float32).reshape(H, W, 3), al[..., None]], -1), 0, 1)
                           * 255 + 0.5).astype(np.uint8)
         stack.append({'name': name, 'rgba': cache[key], 'mode': mode, 'opacity': op, 'visible': vis})
-    baked = {k: float(job.get(k, 1.0)) for k in ('lineOpacity', 'boldOpacity', 'assemblyOpacity', 'highlightOpacity')}
     merged = final_img[..., :3] if white else final_img
     path = os.path.splitext(out_path)[0] + '.psd'
-    psdwriter.write_psd(path, W, H, stack, np.ascontiguousarray(merged), instructions='Inkwell ' + json.dumps(baked))
+    psdwriter.write_psd(path, W, H, stack, np.ascontiguousarray(merged), 
+                        instructions='Inkwell ' + json.dumps({'v': 2, 'look': job.get('look') or {}}))
     tlog('PSD: %d layers, %s' % (len(stack), path))
+
+
+TOON_ID, BOLD_ID = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)     # stroke colours in the lines pass: which kind, not the look
 
 
 def lines_only_pass(scene, frame_h, specs, label):
@@ -1071,10 +1087,10 @@ def lines_only_pass(scene, frame_h, specs, label):
         bpy.ops.render.render(write_still=True)
         ch_ = read_exr(exr)
         la = np.clip(ch_['Combined.A'], 0, 1)
-        lc = to_srgb(np.clip(np.stack([ch_['Combined.R'], ch_['Combined.G'], ch_['Combined.B']], -1)
-                             / np.maximum(la, 1e-6)[..., None], 0, 1))
+        r_, g_ = np.maximum(ch_['Combined.R'], 0), np.maximum(ch_['Combined.G'], 0)
+        toon = la * r_ / np.maximum(r_ + g_, 1e-6)          # red strokes = toon, green = bold parts
         tlog('%s: %d line px' % (label, int((la > 0.5).sum())))
-        return la, lc
+        return toon, np.clip(la - toon, 0, 1)
     except Exception as e:
         print('NPR lines pass failed:', e)
         return None
@@ -1092,15 +1108,14 @@ def main_line_specs():
     specs = []
     toon_col = bpy.data.collections.get('NPR_TOON')
     if toon_col and len(toon_col.objects):
-        ink, op = hex_srgb(job.get('lineColor')), job.get('lineOpacity', 1.0)
+        ink, op = TOON_ID, 1.0                 # coverage only: colour and opacity go on in composite()
         sil = float((job.get('lineFx') or {}).get('silhouette', job.get('silhouetteWeight', 1.0)) or 1.0)
         if abs(sil - 1.0) > 0.01:      # silhouettes heavier than the lines inside the shape
             specs.append((job.get('detailPx', 3) * sil, toon_col, 'NPR_Lines_Detail', True, ink, op, 'split'))
         else:
             specs.append((job.get('detailPx', 3), toon_col, 'NPR_Lines_Detail', True, ink, op))
     for i, col in enumerate(c_ for c_ in bpy.data.collections if c_.name.startswith('NPR_BOLDPART_')):
-        specs.append((job.get('boldPx', 4.5), col, 'NPR_Lines_BoldPart_%03d' % i, False, hex_srgb(job.get('boldColor')),
-                      job.get('boldOpacity', 1.0)))
+        specs.append((job.get('boldPx', 4.5), col, 'NPR_Lines_BoldPart_%03d' % i, False, BOLD_ID, 1.0))
     return specs
 
 
@@ -1110,8 +1125,7 @@ def render_glass_lines(scene, glass_objs, frame_h):
     for o in glass_objs:
         o.hide_render = False
     return lines_only_pass(scene, frame_h, [(job.get('detailPx', 3), bpy.data.collections['NPR_GLASS'],
-                                             'NPR_Lines_Glass', True, hex_srgb(job.get('lineColor')),
-                                             job.get('lineOpacity', 1.0))], 'Lines of translucent parts')
+                                             'NPR_Lines_Glass', True, TOON_ID, 1.0)], 'Lines of translucent parts')
 
 
 def render():
@@ -1166,7 +1180,7 @@ def render():
     if job.get('debugLines') and main_lines is not None:    # test hook: the toon-line layer alone
         o_ = oiio.ImageOutput.create(job['debugLines'])
         o_.open(job['debugLines'], oiio.ImageSpec(W, H, 1, 'uint8'))
-        o_.write_image(np.ascontiguousarray(((1 - main_lines[0]) * 255 + 0.5).astype(np.uint8)[..., None])); o_.close()
+        o_.write_image(np.ascontiguousarray(((1 - np.clip(main_lines[0] + main_lines[1], 0, 1)) * 255 + 0.5).astype(np.uint8)[..., None])); o_.close()
     glass_lines = render_glass_lines(scene, glass_objs, frame_h) if glass_objs else None
     progress(1.0, 'Compositing outlines')
     keys = json.loads(scene.get('npr_groups', '[]'))
@@ -1184,7 +1198,8 @@ def render():
 # composite settings (shadow blend and colour, highlight, glow, flat mix, strokes, background...)
 # don't. The last render's layers are kept beside scene.blend; an Update that only changed
 # composite settings redoes the composite from them (~1 s instead of a full render).
-COMPOSITE_ONLY = {'out', 'mode', 'exposure', 'blendMix', 'shadowTint', 'shadowLocal', 'shadowHueShift',
+LAST_FORMAT = 2       # bump when the cached layers change shape
+COMPOSITE_ONLY = {'out', 'mode', 'look', 'lineColor', 'lineOpacity', 'boldColor', 'boldOpacity', 'exposure', 'blendMix', 'shadowTint', 'shadowLocal', 'shadowHueShift',
                   'flatMix', 'fusionImage', 'highlight', 'highlightSize', 'highlightSoft',
                   'highlightOpacity', 'highlightColor', 'glowPx', 'glowStrength', 'assemblyStroke',
                   'assemblyPx', 'assemblyColor', 'assemblyOpacity', 'background', 'psd',
@@ -1199,7 +1214,7 @@ def render_key():
     d = {k: v for k, v in job.items() if k not in COMPOSITE_ONLY}
     cam = open(job['camera']).read() if os.path.exists(job['camera']) else ''
     bm = os.path.getmtime(job['blend']) if os.path.exists(job['blend']) else 0
-    return hashlib.sha1(json.dumps([d, cam, bm], sort_keys=True, default=str).encode()).hexdigest()
+    return hashlib.sha1(json.dumps([LAST_FORMAT, d, cam, bm], sort_keys=True, default=str).encode()).hexdigest()
 
 
 def save_last(exr, keys, main_lines, glass_lines):
@@ -1209,8 +1224,8 @@ def save_last(exr, keys, main_lines, glass_lines):
         arrs = {}
         for n, l in (('main', main_lines), ('glass', glass_lines)):
             if l is not None:
-                arrs[n + '_a'] = (l[0] * 255 + 0.5).astype(np.uint8)
-                arrs[n + '_c'] = (l[1] * 255 + 0.5).astype(np.uint8)
+                arrs[n + '_toon'] = (l[0] * 255 + 0.5).astype(np.uint8)
+                arrs[n + '_bold'] = (l[1] * 255 + 0.5).astype(np.uint8)
         np.savez(os.path.join(d, 'lines.npz'), **arrs)
         with open(os.path.join(d, 'meta.json'), 'w') as f:
             json.dump({'key': render_key(), 'groups': keys}, f)
@@ -1230,8 +1245,8 @@ def try_recomposite():
             return False
         progress(0.5, 'Recompositing (render and lines unchanged)')
         z = np.load(os.path.join(d, 'lines.npz'))
-        ln = {n: (z[n + '_a'].astype(np.float32) / 255.0, z[n + '_c'].astype(np.float32) / 255.0)
-              for n in ('main', 'glass') if n + '_a' in z.files}
+        ln = {n: (z[n + '_toon'].astype(np.float32) / 255.0, z[n + '_bold'].astype(np.float32) / 255.0)
+              for n in ('main', 'glass') if n + '_toon' in z.files}
         drawn = composite(os.path.join(d, 'render.exr'), job['out'], meta['groups'], ln.get('glass'), ln.get('main'))
         tlog('recomposited (%d bold outlines)' % drawn)
         print(DONE_MARK + json.dumps({'out': job['out'], 'width': W, 'height': H, 'bold': drawn, 'recomposite': True}))

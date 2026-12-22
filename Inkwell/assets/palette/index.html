@@ -115,8 +115,8 @@
           <label>Preset</label><select id="lookPreset" class="wide"></select></div>
         <div class="prop look-save" title="Save the current shadow blend and color as a look of your own">
           <label>Save as</label><input type="text" id="lookName" placeholder="Name" maxlength="40"><button id="btnLookSave" disabled>Save</button></div>
-        <div class="prop" title="Read the layer opacities of the Inkwell PSD open in Photoshop (shadow blend layers, lines, outlines, highlight) back into these settings">
-          <label>Photoshop</label><button id="btnPullLook" class="btn-outline span-end">Pull look</button></div>
+        <div class="prop" title="Bring the look of an Inkwell PSD back into the settings: its stored settings, plus any layer opacities and colors you changed">
+          <label>Photoshop</label><span class="pull"><button id="btnPullLook" class="btn-outline" title="From the document open in Photoshop, or pick a file if there isn't one">Pull look</button><button id="btnPullFile" class="btn-icon field-btn" title="Pull the look from a PSD file"><svg><use href="#i-folder"/></svg></button></span></div>
         <div class="prop" id="lookDeleteRow" hidden>
           <label></label><span class="caption-label" id="lookDeleteNote"></span><button id="btnLookDelete" title="Delete this saved look">Delete</button></div>
       </div>

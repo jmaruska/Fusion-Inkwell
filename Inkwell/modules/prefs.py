@@ -13,8 +13,8 @@ DEFAULTS = {
     'width': 1920,                 # custom width; the height follows the frame's aspect
     'quality': 'draft',            # draft (48 samples) | final (256)
     'denoise': True,               # off = Cycles' natural grain
-    'fusionShading': False,
-    'flatMix': 0.0,                # % flat appearance colour mixed into the Fusion capture        # multiply our toon + AO over Fusion's own shaded viewport
+    'fusionShading': False,        # colour source: False = flat appearance colours, True = Fusion's viewport
+    'flatMix': 0.0,                # % flat appearance colour mixed into the Fusion capture
     'fusionEdges': False,          # keep Fusion's visible edge lines in that capture
     'blendMultiply': 100.0,        # Fusion shading mix, %: each mode's change added at this strength
     'blendLinearBurn': 0.0,
@@ -43,7 +43,7 @@ DEFAULTS = {
     'assemblyColor': '#0a0a0a',    # assembly stroke
     'boldOpacity': 100.0,          # %
     'assemblyOpacity': 100.0,      # %
-    'outputFormat': 'png',         # png | psd (PNG plus layer PNGs stacked into a PSD by Photoshop)
+    'outputFormat': 'png',         # png | psd (PNG plus a layered PSD)
     'background': 'white',         # white | transparent
     'ground': False,               # shadow-catcher ground (AO in alpha)
     'groundAuto': True,            # ground under the model's floor; off = groundHeight
@@ -57,6 +57,15 @@ DEFAULTS = {
     'openWhenDone': True,
     'paletteLeft': -1, 'paletteTop': -1,
 }
+
+# The look: what a PSD stores and Pull look restores. Everything that shapes the picture; not the
+# framing, size, output, ground height or per-part checkboxes.
+LOOK = ('fusionShading', 'flatMix', 'fusionEdges', 'blendMultiply', 'blendLinearBurn', 'blendColorBurn',
+        'shadowTint', 'shadowLocal', 'shadowHueShift', 'glowPx', 'glowStrength',
+        'detailPx', 'lineColor', 'lineOpacity', 'intersections', 'silhouetteWeight', 'creaseDeg',
+        'highlight', 'highlightSize', 'highlightSoft', 'highlightOpacity', 'highlightColor',
+        'boldPx', 'boldColor', 'boldOpacity', 'assemblyStroke', 'assemblyPx', 'assemblyColor',
+        'assemblyOpacity', 'aoStrength', 'exposure', 'key', 'bounce')
 
 
 def base_dir():
