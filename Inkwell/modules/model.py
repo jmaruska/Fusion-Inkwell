@@ -119,16 +119,17 @@ def render_flags(des):
     keys of components that have bold set on themselves (bold doesn't inherit)."""
     flags = load_flags(des)
     root = des.rootComponent
-    out = {'root': {k: v for k, v in flags_for(flags, root.id).items() if k in CASCADING}}
-    eff = {None: flags_for(flags, root.id)}
+    out = {}
+
+    def add(key, f):
+        out[key] = {k: f[k] for k in CASCADING}
+        return f
 
     def walk(occs, parent):
         for i in range(occs.count):
             o = occs.item(i)
-            f = flags_for(flags, o.component.id, parent)
-            out[o.fullPathName] = {k: f[k] for k in CASCADING}
-            walk(o.childOccurrences, f)
-    walk(root.occurrences, eff[None])
+            walk(o.childOccurrences, add(o.fullPathName, flags_for(flags, o.component.id, parent)))
+    walk(root.occurrences, add('root', flags_for(flags, root.id)))
     bold = (['root'] if flags.get(root.id, {}).get('bold') else []) + \
            [o.fullPathName for o in root.allOccurrences if flags.get(o.component.id, {}).get('bold')]
     return {'flags': out, 'boldKeys': bold}
@@ -147,38 +148,55 @@ def tree_signature(des):
     return h.hexdigest()
 
 
+def body_shape(b):
+    """Changes whenever the body's geometry does: its revision, or for mesh bodies (no revision) its box.
+    Not both: Fusion recomputes a precise box on every read (190 bodies: 1 s; revisions: 1 ms)."""
+    try:
+        return b.revisionId
+    except Exception:
+        bb = b.boundingBox
+        lo, hi = bb.minPoint, bb.maxPoint
+        return '%.4f,%.4f,%.4f,%.4f,%.4f,%.4f' % (lo.x, lo.y, lo.z, hi.x, hi.y, hi.z)
+
+
 def signature(des):
     """Fingerprint of the exported geometry (structure, visibility, placement, appearances).
-    Changes => Update renders the previous geometry."""
+    Changes => Update renders the previous geometry. Flags are not part of it: Update applies the
+    current checkboxes to the cached geometry."""
     h = hashlib.sha1()
-    tl = des.timeline
+
+    def add(fmt, *args):
+        h.update((fmt % args).encode())
+
+    def add_matrix(m):
+        h.update(','.join('%.4f' % v for v in m.asArray()).encode())
+
     try:
-        h.update(('%d/%d' % (tl.markerPosition, tl.count)).encode())
+        add('%d/%d', des.timeline.markerPosition, des.timeline.count)
     except Exception:
-        pass
+        pass                                             # direct modelling: no timeline
     root = des.rootComponent
-    for occ in root.allOccurrences:
-        h.update(occ.fullPathName.encode())
-        h.update(str(occ.isLightBulbOn).encode())
+    comps = {root.id: root}
+    occs = root.allOccurrences
+    for i in range(occs.count):
+        occ = occs.item(i)
+        comps.setdefault(occ.component.id, occ.component)
+        add('%s|%s|%s', occ.fullPathName, occ.isLightBulbOn, occ.appearance.name if occ.appearance else '')
+        add_matrix(occ.transform2)
+    for comp in comps.values():                          # once per component, however many instances
         try:
-            h.update(('%.3f' % occ.component.opacity).encode())   # translucent parts render differently
+            add('%.3f', comp.opacity)                    # translucent parts render differently
         except Exception:
             pass
-        h.update((occ.appearance.name if occ.appearance else '').encode())
-        h.update(','.join('%.4f' % v for v in occ.transform2.asArray()).encode())
-    for comp in [root] + [o.component for o in root.allOccurrences]:
-        for b in list(comp.bRepBodies) + list(comp.meshBodies):
-            bb = b.boundingBox
-            h.update(('%s|%s|%.4f,%.4f,%.4f,%.4f,%.4f,%.4f|%s' % (
-                b.name, b.isLightBulbOn, bb.minPoint.x, bb.minPoint.y, bb.minPoint.z,
-                bb.maxPoint.x, bb.maxPoint.y, bb.maxPoint.z, b.appearance.name if b.appearance else '')).encode())
-    for comp in [root] + [o.component for o in root.allOccurrences]:
+        for bodies in (comp.bRepBodies, comp.meshBodies):
+            for i in range(bodies.count):
+                b = bodies.item(i)
+                add('%s|%s|%s|%s', b.name, b.isLightBulbOn, b.appearance.name if b.appearance else '', body_shape(b))
         try:
             for i in range(comp.decals.count):
-                dc = comp.decals.item(i)
-                h.update(('%s|%d|%.3f|%s' % (dc.name, dc.isLightBulbOn, dc.opacity,          # imageFilename is a per-session temp path
-                          ','.join('%.4f' % v for v in dc.transform.asArray()))).encode())
+                d = comp.decals.item(i)                  # (imageFilename is a per-session temp path)
+                add('%s|%d|%.3f', d.name, d.isLightBulbOn, d.opacity)
+                add_matrix(d.transform)
         except Exception:
             pass
-    # flags are not part of it: Update applies the current checkboxes to the cached geometry
     return h.hexdigest()

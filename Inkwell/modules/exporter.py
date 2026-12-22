@@ -1,6 +1,6 @@
-"""Fusion -> Blender export: scene.bin (raw mesh arrays, one object per visible body), scene.json (per-body flags/colors,
-bold groups) and camera.json. Bodies are written as short ids (b00001...) because Blender truncates
-object names at 63 chars; scene.json maps each id to its namespaced path (Occurrence:1+Child:1:Body)."""
+"""Fusion -> Blender export: scene.bin (raw mesh arrays), scene.json (bodies, appearances, textures,
+decals) and camera.json. Bodies are written as short ids (b00001...) because Blender truncates object
+names at 63 chars; scene.json maps each id to its namespaced path (Occurrence:1+Child:1:Body)."""
 import adsk.core, adsk.fusion, os, json, re, time, hashlib, struct, shutil
 from array import array
 from . import model, log
@@ -35,24 +35,27 @@ def effective_appearance(body, occ):
     return body.appearance
 
 
+# where the different appearance types keep their colour (each type has one of these)
+COLOR_PROPS = ('opaque_albedo', 'generic_diffuse', 'metal_f0', 'layered_diffuse', 'transparent_color')
+
+
+def _rgb(prop):
+    """A colour property's value as sRGB 0-1, or None."""
+    p = adsk.core.ColorProperty.cast(prop)
+    c = p.value if p else None
+    return [c.red / 255.0, c.green / 255.0, c.blue / 255.0] if c else None
+
+
 def appearance_color(ap):
+    """(name, sRGB 0-1 colour or None) of an appearance."""
     if not ap:
         return None, None
     props = ap.appearanceProperties
-    for pid in ('opaque_albedo', 'generic_diffuse', 'metal_f0', 'layered_diffuse', 'transparent_color'):
-        p = adsk.core.ColorProperty.cast(props.itemById(pid))
-        if p and p.value:
-            c = p.value
-            return ap.name, [c.red / 255.0, c.green / 255.0, c.blue / 255.0]
-    for i in range(props.count):
-        p = adsk.core.ColorProperty.cast(props.item(i))
-        if p and p.value:
-            c = p.value
-            return ap.name, [c.red / 255.0, c.green / 255.0, c.blue / 255.0]
+    for p in [props.itemById(pid) for pid in COLOR_PROPS] + [props.item(i) for i in range(props.count)]:
+        rgb = _rgb(p)
+        if rgb:
+            return ap.name, rgb
     return ap.name, None
-
-
-TEX_COLOR_PROPS = ('opaque_albedo', 'generic_diffuse', 'layered_diffuse', 'metal_f0', 'transparent_color')
 
 
 def appearance_texture(ap):
@@ -62,7 +65,7 @@ def appearance_texture(ap):
     if not ap:
         return None
     props = ap.appearanceProperties
-    for pid in TEX_COLOR_PROPS:
+    for pid in COLOR_PROPS:
         cp = adsk.core.ColorProperty.cast(props.itemById(pid))
         if not (cp and cp.hasConnectedTexture):
             continue
@@ -139,11 +142,9 @@ def appearance_emission(ap):
         on = adsk.core.BooleanProperty.cast(props.itemById('opaque_emission'))
         if not (on and on.value):
             return None
-        mod = adsk.core.ColorProperty.cast(props.itemById('opaque_luminance_modifier'))
-        m = [mod.value.red / 255.0, mod.value.green / 255.0, mod.value.blue / 255.0] if mod and mod.value else [1, 1, 1]
-        _, rgb = appearance_color(ap)
-        rgb = rgb or [1, 1, 1]
-        return [rgb[i] * m[i] for i in range(3)]
+        glow = _rgb(props.itemById('opaque_luminance_modifier')) or [1, 1, 1]
+        rgb = appearance_color(ap)[1] or [1, 1, 1]
+        return [rgb[i] * glow[i] for i in range(3)]
     except Exception:
         return None
 
@@ -160,7 +161,7 @@ def thin_body_tolerances(items):
     HQ = adsk.fusion.TriangleMeshQualityOptions.HighQualityTriangleMesh
     LOW = adsk.fusion.CalculationAccuracy.LowCalculationAccuracy
     out = {}
-    for path, b, comp, owner, occ in items:
+    for path, b, owner, occ in items:
         try:
             if b.isSolid:
                 pp = b.getPhysicalProperties(LOW)
@@ -180,10 +181,20 @@ def thin_body_tolerances(items):
     return out
 
 
+def _copy_by_content(src, folder):
+    """Copy an image into the cache, named by its contents (Fusion's own paths are temporary or can
+    change between sessions). Returns the copy's path."""
+    os.makedirs(folder, exist_ok=True)
+    with open(src, 'rb') as f:
+        digest = hashlib.sha1(f.read()).hexdigest()
+    dst = os.path.join(folder, digest + os.path.splitext(src)[1].lower())
+    if not os.path.exists(dst):
+        shutil.copyfile(src, dst)
+    return dst
+
+
 def write_camera(path):
-    app = adsk.core.Application.get()
-    vp = app.activeViewport
-    cam = vp.camera
+    cam = adsk.core.Application.get().activeViewport.camera
     ortho = None
     if cam.cameraType == adsk.core.CameraTypes.OrthographicCameraType:  # == 0
         ok, ew, eh = cam.getExtents()
@@ -195,38 +206,41 @@ def write_camera(path):
             'perspectiveAngle': cam.perspectiveAngle,   # vertical FOV (measured)
             'cameraType': int(cam.cameraType),          # 0 ortho, 1 persp, 2 persp w/ ortho faces
             'viewExtents': cam.viewExtents,             # ortho: frame height (measured)
-            'orthoExtents': ortho,
-            'viewport': [vp.width, vp.height]}
+            'orthoExtents': ortho}
     with open(path, 'w') as f:
         json.dump(data, f, indent=2)
-    return data
 
 
 class MeshCache:
     """Native (component-space) body meshes on disk, so unchanged bodies are never re-meshed.
     Meshing is Fusion's cost, not ours: a 23,687-face imported body takes ~29 s every time
-    (production drone, 2026-12-15). Keyed by the native body, its face count, its component-space
-    box and the tolerance; placement comes from the occurrence transform, so moving parts, posing
-    joints or adding instances reuses the mesh. Also remembers whether a body has face-level
-    appearances (reading every face is as slow as meshing)."""
+    (production drone, 2026-12-15). Keyed by the native body, its revision and the
+    tolerance; placement comes from the occurrence transform, so moving
+    parts, posing joints or adding instances reuses the mesh. Also remembers whether a body has
+    face-level appearances (reading every face is as slow as meshing)."""
+    KEEP_DAYS = 14                       # meshes no export has used for this long are deleted
 
     def __init__(self, root):
         self.dir = os.path.join(root, 'meshcache')
         os.makedirs(self.dir, exist_ok=True)
         self.index_path = os.path.join(self.dir, 'index.json')
         try:
-            self.index = json.load(open(self.index_path))
+            with open(self.index_path) as f:
+                self.index = json.load(f)
         except Exception:
             self.index = {}
+        self.used = set()
         self.hits = self.misses = 0
 
     @staticmethod
     def key(nb, tol):
-        bb = nb.boundingBox
-        raw = '%s|%d|%.5f,%.5f,%.5f,%.5f,%.5f,%.5f|%s|nd%g' % (nb.entityToken, nb.faces.count, bb.minPoint.x, bb.minPoint.y,
-                                                              bb.minPoint.z, bb.maxPoint.x, bb.maxPoint.y, bb.maxPoint.z, tol,
-                                                              MAX_NORMAL_DEV)      # a mesh-setting change re-meshes
+        raw = '%s|%s|%s|nd%g' % (nb.entityToken, model.body_shape(nb), tol, MAX_NORMAL_DEV)   # a mesh-setting change re-meshes
         return hashlib.sha1(raw.encode()).hexdigest()
+
+    def entry(self, key):
+        """What's remembered about a body besides its mesh (a dict to add to)."""
+        self.used.add(key)
+        return self.index.setdefault(key, {})
 
     def get(self, key):
         p = os.path.join(self.dir, key + '.bin')
@@ -235,6 +249,7 @@ class MeshCache:
                 nv, nt = struct.unpack('<ii', fh.read(8))
                 co = array('f'); co.fromfile(fh, nv * 3)
                 idx = array('i'); idx.fromfile(fh, nt * 3)
+            os.utime(p)                                      # still in use: see save()
             self.hits += 1
             return co, idx
         except Exception:
@@ -249,8 +264,20 @@ class MeshCache:
         return co, idx
 
     def save(self):
+        """Write the index and drop what no recent export has used."""
         try:
-            json.dump(self.index, open(self.index_path, 'w'))
+            old = time.time() - self.KEEP_DAYS * 86400
+            keep = set(self.used)
+            for name in os.listdir(self.dir):
+                key, ext = os.path.splitext(name)
+                if ext != '.bin':
+                    continue
+                if key in self.used or os.path.getmtime(os.path.join(self.dir, name)) > old:
+                    keep.add(key)
+                else:
+                    os.remove(os.path.join(self.dir, name))
+            with open(self.index_path, 'w') as f:
+                json.dump({k: v for k, v in self.index.items() if k in keep}, f)
         except Exception:
             log.error('saving mesh cache index failed')
 
@@ -262,11 +289,14 @@ def export_scene(des, workdir, progress=None):
     flags = model.load_flags(des)
     root = des.rootComponent
 
-    # (path, body, component, owning-occurrence-path or 'root')
-    items = [(_clean(root.name + ':' + b.name), b, root, 'root', None) for b in root.bRepBodies]
-    for occ in root.allOccurrences:
-        for b in occ.bRepBodies:
-            items.append((_clean(occ.fullPathName + ':' + b.name), b, occ.component, occ.fullPathName, occ))
+    # every place bodies can be: (occurrence or None for the root, its component, owner key)
+    places = [(None, root, 'root')] + [(o, o.component, o.fullPathName) for o in root.allOccurrences]
+
+    def body_path(occ, body):
+        return _clean('%s:%s' % (occ.fullPathName if occ else root.name, body.name))
+
+    items = [(body_path(occ, b), b, owner, occ)
+             for occ, comp, owner in places for b in (occ.bRepBodies if occ else root.bRepBodies)]
 
     # Geometry goes to one raw binary file (float32 xyz, int32 triangle indices per part); scene.json
     # holds the byte offsets. Formatting millions of OBJ text lines in Python dominated the export
@@ -274,11 +304,18 @@ def export_scene(des, workdir, progress=None):
     binf = open(os.path.join(workdir, 'scene.bin'), 'wb')
     T = {'mesh': 0.0, 'write': 0.0, 'scan': 0.0}
     t_all = time.time()
-    mats, bodies, off, n, face_split = {}, {}, 0, 0, 0
-    path_to_ids = {}
+    mats, bodies, face_split, nverts = {}, {}, 0, 0
     HQ = adsk.fusion.TriangleMeshQualityOptions.HighQualityTriangleMesh
     S = adsk.core.AppearanceSourceTypes
     FACE_SRC = (S.FaceAppearanceSource, S.OverrideAppearanceSource)
+
+    def write_mesh(co, idx, **extra):
+        """Append one mesh to scene.bin; returns its place there, for scene.json."""
+        nonlocal nverts
+        v = binf.tell(); array('f', co).tofile(binf)
+        i = binf.tell(); array('i', idx).tofile(binf)
+        nverts += len(co) // 3
+        return dict(extra, v=[v, len(co) // 3], i=[i, len(idx) // 3])
 
     def tessellate(ent, display_ok=False, tol=None):
         t0 = time.time()
@@ -321,17 +358,19 @@ def export_scene(des, workdir, progress=None):
             tex = None
             try:
                 tex = appearance_texture(ap)
-                if tex:                                  # copy: the library path can change between sessions
-                    tdir = os.path.join(workdir, 'textures'); os.makedirs(tdir, exist_ok=True)
-                    dst = os.path.join(tdir, hashlib.sha1(open(tex['file'], 'rb').read()).hexdigest() +
-                                       os.path.splitext(tex['file'])[1].lower())
-                    if not os.path.exists(dst):
-                        shutil.copyfile(tex['file'], dst)
-                    tex['file'] = dst
+                if tex:
+                    tex['file'] = _copy_by_content(tex['file'], os.path.join(workdir, 'textures'))
             except Exception:
                 log.error('texture of %s skipped' % apname); tex = None
             textures[mname] = tex
         return mname
+
+    def add_body(path, owner, occ, body, ap, matrix, parts, **extra):
+        name, rgb = appearance_color(ap)
+        f = model.flags_for_occ(flags, root, occ)            # Update overrides these with the current checkboxes
+        bodies['b%05d' % (len(bodies) + 1)] = dict(
+            extra, path=path, owner=owner, appearance=name, rgb=rgb, opacity=body_opacity(body), matrix=matrix,
+            toon=f['toon'], ao=f['ao'], color=f['color'], materials=sorted({p['mat'] for p in parts}), parts=parts)
 
     cache = MeshCache(workdir)
     t0 = time.time()
@@ -340,7 +379,7 @@ def export_scene(des, workdir, progress=None):
     T['thin'] = time.time() - t0
 
     n_items = len(items)
-    for k_item, (path, b, comp, owner, occ) in enumerate(items):
+    for k_item, (path, b, owner, occ) in enumerate(items):
         if not b.isVisible:
             continue
         progress(k_item / max(n_items, 1), 'Meshing %d of %d: %s' % (k_item + 1, n_items, path.split('+')[-1]))
@@ -350,20 +389,16 @@ def export_scene(des, workdir, progress=None):
         groups, matrix = {}, None
         nb = b.nativeObject or b                                 # component-space body (same for every instance)
         key = MeshCache.key(nb, tol)
-        entry = cache.index.setdefault(key, {})
+        entry = cache.entry(key)
         t0 = time.time()
-        split = False
-        fl = model.flags_for_occ(flags, root, occ)
-        if True:                                                 # split even when color is off: Update may turn it on
-            if 'split' not in entry:
-                try:
-                    fs = nb.faces                                # indexed access: ~2x faster than iterating
-                    entry['split'] = any(fs.item(i).appearanceSourceType in FACE_SRC for i in range(fs.count))
-                except Exception:
-                    entry['split'] = False
-            split = entry['split']
+        if 'split' not in entry:                                 # also when color is off: Update may turn it on
+            try:
+                fs = nb.faces                                    # indexed access: ~2x faster than iterating
+                entry['split'] = any(fs.item(i).appearanceSourceType in FACE_SRC for i in range(fs.count))
+            except Exception:
+                entry['split'] = False
         T['scan'] += time.time() - t0
-        if split:
+        if entry['split']:
             face_split += 1
             for f in b.faces:                                    # rare: per-face, in assembly space
                 ap = f.appearance if f.appearanceSourceType in FACE_SRC else body_ap
@@ -377,10 +412,6 @@ def export_scene(des, workdir, progress=None):
                 matrix = list(occ.transform2.asArray())          # row-major, full world placement
         if not any(idx for parts in groups.values() for _, idx in parts):
             continue
-        n += 1
-        bid = 'b%05d' % n
-        apname, rgb = appearance_color(body_ap)
-        f = fl
         texmap = None
         if any(textures.get(mn) for mn in groups):
             try:
@@ -401,29 +432,16 @@ def export_scene(des, workdir, progress=None):
                     texmap = {'type': pm.projectedTextureMapType, 'matrix': list(tm.asArray()), 'origin': lo}
             except Exception:
                 log.error('texture map of %s skipped' % path)
-        bodies[bid] = {'path': path, 'owner': owner, 'appearance': apname, 'rgb': rgb, 'texmap': texmap,
-                       'opacity': body_opacity(b),
-                       'toon': f['toon'], 'ao': f['ao'], 'color': f['color'], 'materials': sorted(groups),
-                       'matrix': matrix}
-        path_to_ids.setdefault(owner, []).append(bid)
         t0 = time.time()
-        parts_meta = []
-        for mname, parts in groups.items():
-            for co, idx in parts:
-                if not idx:
-                    continue
-                v_off = binf.tell(); array('f', co).tofile(binf)
-                i_off = binf.tell(); array('i', idx).tofile(binf)
-                parts_meta.append({'mat': mname, 'v': [v_off, len(co) // 3], 'i': [i_off, len(idx) // 3]})
-                off += len(co) // 3
-        bodies[bid]['parts'] = parts_meta
+        add_body(path, owner, occ, b, body_ap, matrix, texmap=texmap,
+                 parts=[write_mesh(co, idx, mat=mname) for mname, meshes in groups.items() for co, idx in meshes if idx])
         T['write'] += time.time() - t0
 
     # mesh bodies (STL/OBJ imports, scans, mannequins): Fusion's own triangles, component space,
     # placed like their occurrence. Cheap to read, so not cached. 'mesh' lets Blender shade them
     # smooth or faceted (Smooth meshes toggle) instead of the usual weld + angle split.
     progress(1.0, 'Mesh bodies')
-    for occ, comp in [(None, root)] + [(o, o.component) for o in root.allOccurrences]:
+    for occ, comp, owner in places:
         try:
             mbs = comp.meshBodies
             nmb = mbs.count
@@ -438,38 +456,11 @@ def export_scene(des, workdir, progress=None):
                 co, idx = mesh_body_triangles(mb)
                 if not idx:
                     continue
-                owner = occ.fullPathName if occ else 'root'
-                path = _clean((occ.fullPathName if occ else root.name) + ':' + mb.name)
                 ap = effective_appearance(mp, occ)
-                mname = mat_name(ap)
-                apname, rgb = appearance_color(ap)
-                fl = model.flags_for_occ(flags, root, occ)
-                n += 1
-                bid = 'b%05d' % n
-                v_off = binf.tell(); array('f', co).tofile(binf)
-                i_off = binf.tell(); array('i', idx).tofile(binf)
-                off += len(co) // 3
-                bodies[bid] = {'path': path, 'owner': owner, 'appearance': apname, 'rgb': rgb, 'texmap': None,
-                               'opacity': body_opacity(mp),
-                               'toon': fl['toon'], 'ao': fl['ao'], 'color': fl['color'], 'materials': [mname],
-                               'matrix': list(occ.transform2.asArray()) if occ is not None else None, 'mesh': True,
-                               'parts': [{'mat': mname, 'v': [v_off, len(co) // 3], 'i': [i_off, len(idx) // 3]}]}
-                path_to_ids.setdefault(owner, []).append(bid)
+                add_body(body_path(occ, mb), owner, occ, mp, ap, list(occ.transform2.asArray()) if occ else None,
+                         parts=[write_mesh(co, idx, mat=mat_name(ap))], mesh=True)
             except Exception:
                 log.error('mesh body %s skipped' % mb.name)
-
-    # bold groups: every bold node outlines all visible bodies in its subtree as one group
-    bold = []
-    nodes = [('root', root)] + [(o.fullPathName, o.component) for o in root.allOccurrences]
-    for key, comp in nodes:
-        if not flags.get(comp.id, {}).get('bold', False):
-            continue
-        prefix = None if key == 'root' else key
-        members = [bid for owner, ids in path_to_ids.items()
-                   if prefix is None or owner == prefix or owner.startswith(prefix + '+')
-                   for bid in ids]
-        if members:
-            bold.append({'key': key, 'members': members})
 
     # decals: the faces each decal covers (as an overlay mesh), its image and placement.
     # Fusion keeps the image in a temp file; it's copied into the cache so Update can reuse it.
@@ -477,7 +468,7 @@ def export_scene(des, workdir, progress=None):
     decals = []
     by_path = {b['path']: bid for bid, b in bodies.items()}
     ddir = os.path.join(workdir, 'decals')
-    for occ, comp in [(None, root)] + [(o, o.component) for o in root.allOccurrences]:
+    for occ, comp, owner in places:
         try:
             nd = comp.decals.count
         except Exception:
@@ -491,30 +482,20 @@ def export_scene(des, workdir, progress=None):
                 faces = [f for f in dp.faces if f.body.isVisible]
                 if not faces:
                     continue
-                host = by_path.get(_clean((occ.fullPathName if occ else root.name) + ':' + faces[0].body.name))
+                host = by_path.get(body_path(occ, faces[0].body))
                 if not host:
                     continue
-                os.makedirs(ddir, exist_ok=True)
-                img = None
                 src = dn.imageFilename
                 if src and os.path.exists(src):
-                    img = os.path.join(ddir, hashlib.sha1(open(src, 'rb').read()).hexdigest() + os.path.splitext(src)[1].lower())
-                    if not os.path.exists(img):
-                        shutil.copyfile(src, img)
+                    img = _copy_by_content(src, ddir)
                 else:
+                    os.makedirs(ddir, exist_ok=True)
                     img = os.path.join(ddir, hashlib.sha1(dn.entityToken.encode()).hexdigest() + '.png')
                     dn.saveImage(img)
                 tm = dn.transform.copy()                     # component space; placed like its occurrence
                 if occ is not None:
                     tm.transformBy(occ.transform2)
-                parts = []
-                for f in faces:
-                    co, idx = tessellate(f, display_ok=True)
-                    if not idx:
-                        continue
-                    v_off = binf.tell(); array('f', co).tofile(binf)
-                    i_off = binf.tell(); array('i', idx).tofile(binf)
-                    parts.append({'v': [v_off, len(co) // 3], 'i': [i_off, len(idx) // 3]})
+                parts = [write_mesh(co, idx) for co, idx in (tessellate(f, display_ok=True) for f in faces) if idx]
                 if parts:
                     decals.append({'name': dn.name, 'host': host, 'image': img, 'opacity': dn.opacity,
                                    'matrix': list(tm.asArray()), 'parts': parts})
@@ -524,10 +505,10 @@ def export_scene(des, workdir, progress=None):
     binf.close()
     cache.save()
     with open(os.path.join(workdir, 'scene.json'), 'w') as fh:
-        json.dump({'bodies': bodies, 'bold': bold, 'materials': mats, 'decals': decals,
+        json.dump({'bodies': bodies, 'materials': mats, 'decals': decals,
                    'textures': {k: v for k, v in textures.items() if v},
                    'emissive': {k: v for k, v in emissive.items() if v}}, fh, indent=1)
     T['total'] = time.time() - t_all
-    return {'bodies': n, 'verts': off, 'bold_groups': len(bold), 'face_split_bodies': face_split,
+    return {'bodies': len(bodies), 'verts': nverts, 'face_split_bodies': face_split,
             'fine_bodies': len(fine_tol), 'cache_hits': cache.hits, 'cache_misses': cache.misses,
             'secs': {k: round(v, 2) for k, v in T.items()}}

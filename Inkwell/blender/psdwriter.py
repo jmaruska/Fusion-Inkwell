@@ -1,5 +1,6 @@
 """Minimal layered PSD writer (8-bit RGB, RLE): names, blend modes, opacity, visibility, Solid
-Color fill layers with masks, and File Info instructions (XMP). Spec: Adobe Photoshop File Formats Specification."""
+Color fill layers with masks, and File Info instructions (XMP).
+Spec: Adobe Photoshop File Formats Specification."""
 import struct, numpy as np
 
 BLEND = {'NORMAL': b'norm', 'MULTIPLY': b'mul ', 'LINEARBURN': b'lbrn', 'COLORBURN': b'idiv',
@@ -18,11 +19,12 @@ def _packbits_row(row):
     out = bytearray()
     lit_start = None
     rb = row.tobytes()
+
     def flush_lit(a, b):
         while a < b:
             k = min(128, b - a)
             out.append(k - 1); out.extend(rb[a:a + k]); a += k
-    i = 0
+
     for s, l in zip(starts.tolist(), lens.tolist()):
         if l >= 3:
             if lit_start is not None:
@@ -89,9 +91,13 @@ def write_psd(path, width, height, layers, merged, instructions=None):
     """layers: bottom first, each dict(name, mode, opacity 0-100, visible) plus either
     rgba (uint8 HxWx4), or fill (r, g, b 0-255) + mask (uint8 HxW): a Solid Color fill layer,
     recoloured in Photoshop by double-clicking its swatch.
-    merged: HxWx3 or HxWx4 uint8, the flattened image apps without layer support show."""
+    merged: HxWx3 or HxWx4 uint8 (straight alpha), the flattened image apps without layer support
+    show."""
     W, H = width, height
     mch = merged.shape[2]
+    if mch == 4:                                  # stored matted with white, per the spec
+        a = merged[..., 3:4].astype(np.float32) / 255
+        merged = np.concatenate([(merged[..., :3] * a + 255 * (1 - a) + 0.5).astype(np.uint8), merged[..., 3:4]], -1)
     out = bytearray()
     out += b'8BPS' + struct.pack('>H', 1) + b'\0' * 6 + struct.pack('>HIIHH', mch, H, W, 8, 3)
     out += struct.pack('>I', 0)                                             # colour mode data
@@ -131,7 +137,8 @@ def write_psd(path, width, height, layers, merged, instructions=None):
         recs += struct.pack('>I', len(extra)) + extra
         for cid, blob in enc:
             chdata += blob
-    info = struct.pack('>h', len(layers)) + recs + chdata
+    # negative count: the merged image's 4th channel is its transparency, not an extra alpha channel
+    info = struct.pack('>h', -len(layers) if mch == 4 else len(layers)) + recs + chdata
     if len(info) % 2:
         info += b'\0'
     lm = struct.pack('>I', len(info)) + info + struct.pack('>I', 0)        # + empty global mask info

@@ -1,7 +1,7 @@
 """Render framing: the render is a centred crop of the viewport with the chosen aspect, never
 anything beyond the screen edges. The viewport shows the crop with dimmed letterbox / pillarbox
 panels (adapted from CameraTools' overlay_utils: screen billboards placed from the upper-left
-view corner, in screen points)."""
+view corner)."""
 import adsk.core, adsk.fusion, sys
 from . import log
 
@@ -25,11 +25,10 @@ def fit_rect(vw, vh, aspect):
 
 
 def crop(p):
-    """(aspect or None, crop_w, crop_h): the render's share of the viewport's width and height."""
+    """(crop_w, crop_h): the render's share of the viewport's width and height."""
     vp = app.activeViewport
-    a = ASPECTS.get(p.get('aspect', 'viewport'))
-    _, _, w, h = fit_rect(vp.width, vp.height, a)
-    return a, w / vp.width, h / vp.height
+    _, _, w, h = fit_rect(vp.width, vp.height, ASPECTS.get(p['aspect']))
+    return w / vp.width, h / vp.height
 
 
 # ------------------------------------------------------------------ viewport overlay
@@ -52,24 +51,27 @@ def _groups():
 
 
 def clear():
-    """Remove our panels from the active design (also any left by a reload)."""
-    try:
-        gs = _groups()
-        if gs is None:
-            return
-        for i in range(gs.count - 1, -1, -1):
-            g = gs.item(i)
-            if g.id == GROUP_ID:
-                g.deleteMe()
-    except Exception:
-        log.debug('frame overlay clear skipped')
+    """Remove our panels from every open design (switching documents left them behind), including
+    any left by a reload."""
+    for i in range(app.documents.count):
+        try:
+            des = adsk.fusion.Design.cast(app.documents.item(i).products.itemByProductType('DesignProductType'))
+            if not des:
+                continue
+            gs = des.rootComponent.customGraphicsGroups
+            for k in range(gs.count - 1, -1, -1):
+                g = gs.item(k)
+                if g.id == GROUP_ID:
+                    g.deleteMe()
+        except Exception:
+            log.debug('frame overlay clear skipped in one document')
 
 
 def set_visible(on):
     """Hide the panels for a viewport capture (saveAsImage includes custom graphics)."""
     try:
         gs = _groups()
-        for i in range(gs.count if gs else 0):
+        for i in range(gs.count if gs is not None else 0):
             g = gs.item(i)
             if g.id == GROUP_ID:
                 g.isVisible = on
@@ -100,11 +102,18 @@ def _panel(group, x, y, w, h, scale):
         o, adsk.fusion.ViewCorners.upperLeftViewCorner, adsk.core.Point2D.create(x, y))
 
 
+def ensure(p):
+    """Draw the frame if the active document doesn't have it."""
+    gs = _groups()
+    if gs is not None and not any(gs.item(i).id == GROUP_ID for i in range(gs.count)):
+        draw(p)
+
+
 def draw(p):
     """Redraw the letterbox / pillarbox for the render's aspect (nothing for 'viewport')."""
     clear()
-    a = ASPECTS.get(p.get('aspect', 'viewport'))
-    if not a or not p.get('showFrame', True):
+    a = ASPECTS.get(p['aspect'])
+    if not a or not p['showFrame']:
         return
     gs = _groups()
     vp = app.activeViewport

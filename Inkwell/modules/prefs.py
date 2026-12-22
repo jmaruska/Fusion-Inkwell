@@ -22,13 +22,13 @@ DEFAULTS = {
     'shadowTint': '#808080',       # hue of our shadows over Fusion's colours; grey = neutral
     'shadowLocal': 0.0,            # %: shadows take a muted version of Fusion's local colour
     'shadowHueShift': 30.0,        # degrees that local shadow hue moves toward red-magenta
-    'colorPresets': {},            # user looks: name -> {shadow blend and color prefs}
+    'colorPresets': {},            # the user's saved looks: name -> {LOOK settings}
     'glowPx': 0.0,                 # outer glow around emissive parts (px at 1080); 0 = off
     'glowStrength': 60.0,          # %
     'smoothMeshes': True,          # mesh bodies: smooth (averaged normals) or faceted
     'detailPx': 2.0,               # px at 1080 tall
     'lineColor': '#0a0a0a',        # toon lines (Toon tab)
-    'lineOpacity': 100.0,          # % 
+    'lineOpacity': 100.0,          # %
     'intersections': True,         # toon lines where parts touch or pass through each other
     'silhouetteWeight': 1.0,       # x the detail width for silhouettes (1 = same)
     'highlight': False,            # flat specular strip from the key light's direction
@@ -58,8 +58,8 @@ DEFAULTS = {
     'paletteLeft': -1, 'paletteTop': -1,
 }
 
-# The look: what a PSD stores and Pull look restores. Everything that shapes the picture; not the
-# framing, size, output, ground height or per-part checkboxes.
+# The look: what a saved look and a PSD store. Everything that shapes the picture; not the framing,
+# size, output, ground height or per-part checkboxes.
 LOOK = ('fusionShading', 'flatMix', 'fusionEdges', 'blendMultiply', 'blendLinearBurn', 'blendColorBurn',
         'shadowTint', 'shadowLocal', 'shadowHueShift', 'glowPx', 'glowStrength',
         'detailPx', 'lineColor', 'lineOpacity', 'intersections', 'silhouetteWeight', 'creaseDeg',
@@ -74,7 +74,7 @@ def base_dir():
     else:
         root = os.path.expanduser('~/Library/Application Support/Autodesk')
     d = os.path.join(root, 'Inkwell')
-    old = os.path.join(root, 'NP' + 'Render')  # the add-in's name until 2026-12-21: move its settings,
+    old = os.path.join(root, 'NPRender')       # the add-in's name until 2026-12-21: move its settings,
     if not os.path.exists(d) and os.path.isdir(old):   # looks, toolbar pin and caches over once
         try:
             os.rename(old, d)
@@ -122,17 +122,20 @@ def save(p):
         log.error('saving prefs failed')
 
 
-def set_value(key, value):
-    if key not in DEFAULTS:
-        log.warn('unknown pref %r' % key)
-        return
-    c = _coerce(DEFAULTS[key], value)
-    if c is None:
-        log.warn('bad value for pref %r: %r' % (key, value))
-        return
+def update(values):
+    """Save several settings at once; unknown keys and values of the wrong type are skipped."""
     p = load()
-    p[key] = c
+    for key, value in values.items():
+        c = _coerce(DEFAULTS[key], value) if key in DEFAULTS else None
+        if c is None:
+            log.warn('setting %r not saved: %r' % (key, value))
+        else:
+            p[key] = c
     save(p)
+
+
+def set_value(key, value):
+    update({key: value})
 
 
 def cache_dir(doc):

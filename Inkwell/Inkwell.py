@@ -2,7 +2,7 @@
 Entry point only: modules/ start in order and stop in reverse.
 
   modules/   the add-in (Python, runs in Fusion): ui.py owns the command, palette and jobs
-  blender/   runs inside Blender: render.py (scene, render, composite), psdwriter.py
+  blender/   runs inside Blender: render.py is the entry point
   assets/    palette/ (the HTML page) and icons/ (toolbar icons)
   native/    colorpicker.swift (macOS colour panel helper, built on first run)"""
 import adsk.core

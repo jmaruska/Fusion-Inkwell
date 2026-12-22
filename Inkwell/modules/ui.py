@@ -9,6 +9,7 @@ from . import model, exporter, prefs, job, log, frame, selguard, psdread
 app = adsk.core.Application.get()
 ui = app.userInterface
 
+# Custom events and UI objects; all removed by _cleanup()
 CMD_ID = 'jm_InkwellCommand'
 PALETTE_ID = 'jm_InkwellPalette'
 EVENT_ID = 'jm_InkwellJobDone'
@@ -16,7 +17,9 @@ POLL_ID = 'jm_InkwellPoll'
 PROGRESS_ID = 'jm_InkwellProgress'
 PINS_ID = 'jm_InkwellRestorePin'
 COLOR_ID = 'jm_InkwellColorPicked'
-POLL_SECS = 1.5                          # tree visibility poll (only works while the palette is open)
+CAPTURE_ID = 'jm_InkwellCapture'
+PULL_ID = 'jm_InkwellPulledLook'
+POLL_SECS = 1.5                          # tree visibility poll
 PANEL_ID = 'SolidScriptsAddinsPanel'
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the add-in folder
 HTML = os.path.join(HERE, 'assets', 'palette', 'index.html').replace('\\', '/')
@@ -25,7 +28,7 @@ SCRIPT = os.path.join(HERE, 'blender', 'render.py')
 W = 320                                  # fixed palette width
 
 _handlers = []                           # (event, handler) pairs, removed in stop()
-_poll_stop = None                        # threading.Event of the poll thread
+_poll_stop = None                        # threading.Event of the poll thread, while the palette is open
 _tree_sig = None                         # last tree signature sent to the palette
 
 
@@ -55,31 +58,53 @@ def ui_theme():
     return 'light' if t in (T.LightGrayUserInterfaceTheme, T.ClassicUserInterfaceTheme) else 'dark'
 
 
+# ------------------------------------------------------------------ is the export current?
+# signature.txt in the document's cache is the model's fingerprint at its last export. It's written
+# only once Blender has built scene.blend from that export (_JobDone): a cancelled or failed Render
+# leaves none, so the next one is a full render rather than an Update of the old geometry.
+def _signature_file(cdir, pending=False):
+    return os.path.join(cdir, 'signature.pending' if pending else 'signature.txt')
+
+
+def _last_signature(cdir):
+    """The exported model's fingerprint, or None without a usable export."""
+    path = _signature_file(cdir)
+    if not (os.path.exists(path) and os.path.exists(os.path.join(cdir, 'scene.blend'))):
+        return None
+    with open(path) as f:
+        return f.read()
+
+
+def export_state(des):
+    last = _last_signature(prefs.cache_dir(app.activeDocument))
+    return {'exported': last is not None, 'stale': last is not None and last != model.signature(des)}
+
+
+_flags_due = 0.0                         # when send_doc_flags() may look again
+
+
+def send_doc_flags(now=False):
+    """Whether the model changed since the export, for the Render / Update emphasis. It reads every
+    body, so on a big assembly it backs off (at most ~5% of the time goes into it) unless now."""
+    global _flags_due
+    t0 = time.time()
+    if t0 < _flags_due and not now:
+        return
+    try:
+        des = model.active_design()
+        if des:
+            send('docFlags', export_state(des))
+    except Exception:
+        log.debug('doc flags skipped')
+    t1 = time.time()
+    _flags_due = t1 + 20 * (t1 - t0)
+
+
 def doc_state():
     des = model.active_design()
     if not des:
         return {'hasDesign': False}
-    cdir = prefs.cache_dir(app.activeDocument)
-    sig_path = os.path.join(cdir, 'signature.txt')
-    last = open(sig_path).read() if os.path.exists(sig_path) else None
-    return {'hasDesign': True, 'doc': app.activeDocument.name, 'tree': model.tree(des),
-            'exported': last is not None and os.path.exists(os.path.join(cdir, 'scene.blend')),
-            'stale': last is not None and last != model.signature(des)}
-
-
-def _send_doc_flags():
-    """Just the export / changed state (cheap: no tree), for the Render / Update emphasis."""
-    try:
-        des = model.active_design()
-        if not des:
-            return
-        cdir = prefs.cache_dir(app.activeDocument)
-        sig_path = os.path.join(cdir, 'signature.txt')
-        last = open(sig_path).read() if os.path.exists(sig_path) else None
-        send('docFlags', {'exported': last is not None and os.path.exists(os.path.join(cdir, 'scene.blend')),
-                          'stale': last is not None and last != model.signature(des)})
-    except Exception:
-        log.debug('doc flags skipped')
+    return dict(export_state(des), hasDesign=True, doc=app.activeDocument.name, tree=model.tree(des))
 
 
 def push_all():
@@ -87,7 +112,7 @@ def push_all():
     des = model.active_design()
     _tree_sig = model.tree_signature(des) if des else None
     p = prefs.load()
-    p['blenderFound'] = job.find_blender(p.get('blenderPath', ''))
+    p['blenderFound'] = job.find_blender(p['blenderPath'])
     try:
         vp = app.activeViewport
         p['viewportSize'] = [vp.width, vp.height]          # the palette shows the height a custom width gets
@@ -97,7 +122,7 @@ def push_all():
         p['lengthUnits'] = des.unitsManager.defaultLengthUnits if des else ''
     except Exception:
         p['lengthUnits'] = ''
-    send('state', {'prefs': p, 'doc': doc_state(), 'busy': job.Job.running is not None, 'theme': ui_theme()})
+    send('state', {'prefs': p, 'lookKeys': prefs.LOOK, 'doc': doc_state(), 'busy': job.Job.running is not None, 'theme': ui_theme()})
 
 
 def _limit_width(pal, extra=0):
@@ -151,9 +176,12 @@ def show_palette():
     push_all()
     snapshot_selection()
     frame.draw(prefs.load())
+    start_poll()
 
 
 def _on_closed(pal):
+    """Palette closed: from here the add-in is idle (no polling, no overlay, filters back)."""
+    stop_poll()
     close_picker()
     selguard.release()
     frame.clear()
@@ -171,99 +199,75 @@ def render_size(p):
     viewport shows it with dimmed bars), never anything beyond the screen edges. Size sets the
     pixels: the cropped viewport x scale, or a custom width."""
     vp = app.activeViewport
-    _, cw, ch = frame.crop(p)
-    if p.get('resolution') == 'custom':
+    cw, ch = frame.crop(p)
+    if p['resolution'] == 'custom':
         w = int(p['width'])
         return w, max(16, int(round(w * (vp.height * ch) / float(vp.width * cw))))
-    s = float(p.get('scale', 1))
+    s = float(p['scale'])
     return int(round(vp.width * cw * s)), int(round(vp.height * ch * s))
 
 
 AO_CMD = 'ViewAmbientOcclusionCommand'
-CAPTURE_ID = 'jm_InkwellCapture'
-_cap = {}                                  # the capture in flight: path, size, style, callback, phase
+_capture_next = None                       # what the next capture event runs
 
 
-def capture_fusion(path, w, h, edges, on_done):
-    """The viewport as Fusion shades it, for the 'Fusion shading' composite, then on_done(path or None).
+def _set_ao(on):
+    """Switch Fusion's screen-space AO on or off, at once. Returns what it was (None: couldn't).
+    The command's list has two items, On and Off, that can be read and set. (Its execute() toggles
+    instead, and only after the current handler: that got out of step, 2026-12-22.)"""
+    try:
+        items = ui.commandDefinitions.itemById(AO_CMD).controlDefinition.listItems
+        was = items.item(0).isSelected
+        if was != on:
+            items.item(0 if on else 1).isSelected = True
+        return was
+    except Exception:
+        log.error("Fusion's ambient occlusion could not be switched")
+        return None
 
-    Plain Shaded (or with Fusion's visible edges when `edges`), transparent background, Fusion's
-    screen-space AO off. The AO toggle can't be read, so it is ASSUMED ON (the user's setup): toggled
-    for the capture and toggled back after. CommandDefinition.execute() only queues the command until
-    this handler returns, so the capture waits for it: commandTerminated of the toggle, or a 1 s
-    timer if that never comes. Everything else (style, size) is restored in _capture_finish()."""
+
+def capture_fusion(path, w, h, edges):
+    """The viewport as Fusion shades it, for the 'Fusion shading' composite: plain Shaded (or with
+    Fusion's visible edges when `edges`), transparent background, Fusion's own AO off. The view is put
+    back as it was. Returns path, or None if it failed."""
     vp = app.activeViewport
     V = adsk.core.VisualStyles
-    _cap.clear()
-    _cap.update(path=path, w=w, h=h, style=vp.visualStyle, on_done=on_done, phase='waiting', t=time.time())
-    selguard.set_capturing(True)
-    vp.visualStyle = V.ShadedWithVisibleEdgesOnlyVisualStyle if edges else V.ShadedVisualStyle
-    ao = ui.commandDefinitions.itemById(AO_CMD)
-    if ao:
-        ao.execute()                                         # runs after this handler returns
-        _cap['ao'] = True
-        threading.Timer(1.0, lambda: app.fireCustomEvent(CAPTURE_ID, '')).start()
-    else:
-        _capture_now()
-
-
-def _capture_now():
-    if _cap.get('phase') != 'waiting':
-        return
-    _cap['phase'] = 'capturing'
-    vp = app.activeViewport
-    ok = False
+    style, ao, ok = vp.visualStyle, None, False
     try:
-        adsk.doEvents(); vp.refresh(); adsk.doEvents()
-        # the click that started this can land in the viewport AFTER our handler ran (it selects on
-        # the way up), so stray selections are dropped here, right before the capture, too
-        drop_stray_selections(at='capture')
+        vp.visualStyle = V.ShadedWithVisibleEdgesOnlyVisualStyle if edges else V.ShadedVisualStyle
+        ao = _set_ao(False)
         frame.set_visible(False)                             # the frame's bars aren't part of the image
         adsk.doEvents(); vp.refresh(); adsk.doEvents()
-        o = adsk.core.SaveImageFileOptions.create(_cap['path'])
-        o.width, o.height = _cap['w'], _cap['h']
+        # the click that started this can land in the viewport AFTER its handler ran (it selects on
+        # the way up), so stray selections are dropped here, right before the capture, too
+        drop_stray_selections(at='capture')
+        adsk.doEvents(); vp.refresh(); adsk.doEvents()
+        o = adsk.core.SaveImageFileOptions.create(path)
+        o.width, o.height = w, h
         o.isBackgroundTransparent = True; o.isAntiAliased = True
         ok = vp.saveAsImageFileWithOptions(o)
-        if not ok:
-            log.warn('viewport capture failed: rendering without Fusion shading')
     except Exception:
         log.error('viewport capture failed')
     finally:
-        _capture_finish(ok)
-
-
-def _capture_finish(ok):
-    vp = app.activeViewport
-    frame.set_visible(True)
-    try:
-        if _cap.get('ao'):
-            ui.commandDefinitions.itemById(AO_CMD).execute()  # back on (runs after this handler)
-        vp.visualStyle = _cap['style']
-    except Exception:
-        log.error('restoring the view after the capture failed')
-    selguard.set_capturing(False)
-    cb, path = _cap.get('on_done'), _cap.get('path')
-    _cap.clear()
-    if cb:
-        cb(path if ok else None)
-
-
-class _CaptureCommandDone(adsk.core.ApplicationCommandEventHandler):
-    def notify(self, args):
-        try:
-            if args.commandId == AO_CMD and _cap.get('phase') == 'waiting':
-                # let the toggle's redraw happen, then capture from a fresh event
-                app.fireCustomEvent(CAPTURE_ID, '')
-        except Exception:
-            log.error('capture command handler failed')
+        if ao:
+            _set_ao(True)
+        frame.set_visible(True)
+        vp.visualStyle = style
+    return path if ok else None
 
 
 class _CaptureEvent(adsk.core.CustomEventHandler):
+    """The capture runs from an event of its own, once the click that asked for it is over."""
     def notify(self, args):
+        global _capture_next
+        fn, _capture_next = _capture_next, None
         try:
-            _capture_now()
-        except Exception:
-            log.error('capture step failed')
+            if fn:
+                fn()
+        except Exception as e:
+            _render_failed(e)
+        finally:
+            selguard.set_capturing(False)
 
 
 # ------------------------------------------------------------------ stray selections
@@ -308,6 +312,13 @@ def drop_stray_selections(at='start'):
         log.debug('stray selection check skipped')
 
 
+def _render_failed(why):
+    """A render that ended before Blender started: give the buttons back and say so."""
+    log.error('render not started')
+    send('busy', {'busy': False})
+    status('Render failed: %s. See the Text Commands window for details.' % why, 'error')
+
+
 def start_render(mode):
     des = model.active_design()
     if not des:
@@ -316,18 +327,26 @@ def start_render(mode):
     if job.Job.running:
         status('A render is already running.', 'warning'); return
     p = prefs.load()
-    blender = job.find_blender(p.get('blenderPath', ''))
+    blender = job.find_blender(p['blenderPath'])
     if not blender:
         status('Blender not found. Set its path under Settings.', 'error'); return
-    doc = app.activeDocument
-    cdir = prefs.cache_dir(doc)
-    blend = os.path.join(cdir, 'scene.blend')
-    if mode == 'camera' and not os.path.exists(blend):
-        mode = 'full'
-    t0 = time.time()
-    export_msg = ''
     send('busy', {'busy': True})
+    try:
+        _export_and_launch(des, app.activeDocument, p, mode, blender)
+    except Exception as e:
+        _render_failed(e)
+
+
+def _export_and_launch(des, doc, p, mode, blender):
+    """First half of a render: the export (Render only), the camera and the Fusion capture."""
+    cdir = prefs.cache_dir(doc)
+    if mode == 'camera' and _last_signature(cdir) is None:
+        mode = 'full'
+    export_msg = ''
     if mode == 'full':
+        t0 = time.time()
+        if os.path.exists(_signature_file(cdir)):
+            os.remove(_signature_file(cdir))                 # until Blender has built the new scene
         last = [0.0]
 
         def export_progress(frac, label):
@@ -339,69 +358,80 @@ def start_render(mode):
                 adsk.doEvents()
         send('progress', {'frac': 0, 'label': 'Export: starting'})
         adsk.doEvents()
-        try:
-            info = exporter.export_scene(des, cdir, export_progress)
-        except Exception:
-            send('busy', {'busy': False})                    # re-enable the buttons, then report
-            raise
-        with open(os.path.join(cdir, 'signature.txt'), 'w') as f:
+        info = exporter.export_scene(des, cdir, export_progress)
+        with open(_signature_file(cdir, pending=True), 'w') as f:
             f.write(model.signature(des))
         export_msg = '%d bodies, %.1fs export. ' % (info['bodies'], time.time() - t0)
         log.info('export: %s' % info)
     exporter.write_camera(os.path.join(cdir, 'camera.json'))
     w, h = render_size(p)
-    fusion_img = None
-    if p.get('fusionShading'):
+
+    def launch(fusion_img=None):
+        _launch(des, doc, p, mode, cdir, blender, w, h, fusion_img, export_msg)
+    if p['fusionShading']:
         # the capture is the viewport's shape already (render_size), so Fusion doesn't reframe it
         status('Capturing Fusion shading...')
         send('progress', {'frac': 0, 'label': 'Capturing Fusion shading'})
         # the whole viewport at the render's pixel density; Blender crops it to the frame
-        _, cw, ch = frame.crop(p)
-        capture_fusion(os.path.join(cdir, 'fusion_shading.png'), int(round(w / cw)), int(round(h / ch)),
-                       bool(p.get('fusionEdges')),
-                       lambda img: _launch(des, doc, p, mode, cdir, blend, blender, w, h, img, export_msg))
-        return
-    _launch(des, doc, p, mode, cdir, blend, blender, w, h, None, export_msg)
+        cw, ch = frame.crop(p)
+        global _capture_next
+        _capture_next = lambda: launch(capture_fusion(os.path.join(cdir, 'fusion_shading.png'), int(round(w / cw)),
+                                                      int(round(h / ch)), p['fusionEdges']))
+        selguard.set_capturing(True)
+        app.fireCustomEvent(CAPTURE_ID, '')
+    else:
+        launch()
 
 
-def _launch(des, doc, p, mode, cdir, blend, blender, w, h, fusion_img, export_msg):
+def _job_settings(des, p, w, h):
+    """The palette's settings as the Blender side reads them (blender/): percentages as 0-1, lengths in cm."""
+    vp = app.activeViewport
+    units = des.unitsManager
+    as_is = ('denoise', 'smoothMeshes', 'background', 'exposure', 'shadowTint', 'shadowHueShift', 'glowPx',
+             'detailPx', 'lineColor', 'intersections', 'silhouetteWeight', 'creaseDeg',
+             'highlight', 'highlightSize', 'highlightColor',
+             'boldPx', 'boldColor', 'assemblyStroke', 'assemblyPx', 'assemblyColor', 'ground')
+    percent = ('flatMix', 'shadowLocal', 'glowStrength', 'lineOpacity', 'highlightSoft', 'highlightOpacity',
+               'boldOpacity', 'assemblyOpacity', 'aoStrength', 'key')
+    s = {k: p[k] for k in as_is}
+    s.update({k: p[k] / 100.0 for k in percent})
+    s.update(model.render_flags(des))
+    s.update(width=w, height=h, cropH=frame.crop(p)[1], viewAspect=vp.height / float(vp.width),
+             samples=256 if p['quality'] == 'final' else 48,
+             bounces=1 if p['bounce'] else 0, groundBlocks=not p['groundBounce'],
+             groundHeight=None if p['groundAuto'] else units.convert(p['groundHeight'], units.defaultLengthUnits, 'cm'),
+             blendMix={'multiply': p['blendMultiply'] / 100.0, 'linearBurn': p['blendLinearBurn'] / 100.0,
+                       'colorBurn': p['blendColorBurn'] / 100.0},
+             psd=p['outputFormat'] == 'psd', look={k: p[k] for k in prefs.LOOK})
+    return s
+
+
+def _launch(des, doc, p, mode, cdir, blender, w, h, fusion_img, export_msg):
     """Second half of a render: the job file and Blender. Runs right away, or after the viewport
-    capture for Fusion shading (which waits for Fusion's AO toggle)."""
-    if p.get('fusionShading') and not fusion_img:
+    capture for Fusion shading."""
+    if p['fusionShading'] and not fusion_img:
         status('Fusion shading capture failed: rendering without it.', 'warning')
     outdir = os.path.expanduser(p['outputDir'])
     os.makedirs(outdir, exist_ok=True)
     safe = re.sub(r'[^A-Za-z0-9 _.-]', '_', doc.name).strip()
-    out = os.path.join(outdir, '%s %s.png' % (safe, time.strftime('%Y-%m-%d %H%M%S')))
-    jobdata = {'mode': mode, 'bin': os.path.join(cdir, 'scene.bin'), 'scene': os.path.join(cdir, 'scene.json'),
-               'camera': os.path.join(cdir, 'camera.json'), 'blend': blend, 'out': out,
-               'width': w, 'height': h, 'cropH': frame.crop(p)[2], 'viewAspect': app.activeViewport.height / float(app.activeViewport.width), 'samples': 256 if p.get('quality') == 'final' else 48, 'denoise': bool(p.get('denoise', True)), 'smoothMeshes': bool(p.get('smoothMeshes', True)), 'glowPx': p['glowPx'], 'glowStrength': p['glowStrength'] / 100.0, 'fusionImage': fusion_img, 'psd': p.get('outputFormat') == 'psd', 'look': {k: p[k] for k in prefs.LOOK}, 'openWhenDone': bool(p.get('openWhenDone')), 'flatMix': p['flatMix'] / 100.0,
-               'blendMix': {'multiply': p['blendMultiply'] / 100.0, 'linearBurn': p['blendLinearBurn'] / 100.0,
-                         'colorBurn': p['blendColorBurn'] / 100.0}, 'shadowTint': p['shadowTint'], 'shadowLocal': p['shadowLocal'] / 100.0, 'shadowHueShift': p['shadowHueShift'],
-               'detailPx': p['detailPx'], 'lineColor': p['lineColor'], 'lineOpacity': p['lineOpacity'] / 100.0, 'intersections': p['intersections'], 'silhouetteWeight': p['silhouetteWeight'],
-               'highlight': p['highlight'], 'highlightSize': p['highlightSize'], 'highlightSoft': p['highlightSoft'] / 100.0,
-               'highlightOpacity': p['highlightOpacity'] / 100.0, 'highlightColor': p['highlightColor'], 'boldPx': p['boldPx'], 'assemblyStroke': p['assemblyStroke'],
-               'assemblyPx': p['assemblyPx'], 'boldColor': p['boldColor'], 'assemblyColor': p['assemblyColor'], 'boldOpacity': p['boldOpacity'] / 100.0, 'assemblyOpacity': p['assemblyOpacity'] / 100.0, 'background': p['background'], 'creaseDeg': p['creaseDeg'],
-               'ground': p['ground'], 'groundHeight': None if p['groundAuto'] else
-               des.unitsManager.convert(p['groundHeight'], des.unitsManager.defaultLengthUnits, 'cm'), 'bounces': 1 if p['bounce'] else 0, 'aoStrength': p['aoStrength'] / 100.0,
-               'exposure': p['exposure'], 'key': p['key'] / 100.0, 'groundBlocks': not p['groundBounce'],
-               **model.render_flags(des)}
-    jp = os.path.join(cdir, 'job.json')
-    with open(jp, 'w') as f:
-        json.dump(jobdata, f, indent=1)
+    in_cache = lambda name: os.path.join(cdir, name)
+    settings = _job_settings(des, p, w, h)
+    settings.update(mode=mode, scene=in_cache('scene.json'), bin=in_cache('scene.bin'), camera=in_cache('camera.json'),
+                    blend=in_cache('scene.blend'), fusionImage=fusion_img,
+                    out=os.path.join(outdir, '%s %s.png' % (safe, time.strftime('%Y-%m-%d %H%M%S'))))
+    with open(in_cache('job.json'), 'w') as f:
+        json.dump(settings, f, indent=1)
     send('progress', {'frac': 0, 'label': 'Starting Blender'})
-    job.Job(app, EVENT_ID, blender, SCRIPT, jp, blend=blend if mode == 'camera' else None,
-            progress_id=PROGRESS_ID).start()
+    job.Job(app, EVENT_ID, PROGRESS_ID, blender, SCRIPT, in_cache('job.json'),
+            blend=settings['blend'] if mode == 'camera' else None).start()
     log.info('render started: %s %dx%d' % (mode, w, h))
     status(export_msg + 'Rendering %d x %d...' % (w, h))
-    send('busy', {'busy': True})
 
 
-# ------------------------------------------------------------------ Photoshop
+# ------------------------------------------------------------------ Pull look (Photoshop)
 # The PSD is written by Blender (blender/psdwriter.py). Photoshop is only scripted for Pull look,
 # over Apple Events (`do javascript`); the first time, macOS asks to let Fusion control Photoshop.
 PS_ID = 'com.adobe.Photoshop'
-PS_DONE_ID = 'jm_InkwellPhotoshop'
 
 
 def _photoshop(code, timeout=60):
@@ -444,58 +474,8 @@ PULL_JSX = r"""(function () {
   return '{"path":' + q(path) + ',"instructions":' + q(ins) + ',"layers":{' + out.join(',') + '}}';
 })();"""
 
-# layer -> (opacity setting, colour setting, the switch that hiding the layer turns off)
-PULL_LAYERS = {'Flat color': ('flatMix', None, None),
-               'Shadow - Multiply': ('blendMultiply', None, None),
-               'Shadow - Linear Burn': ('blendLinearBurn', None, None),
-               'Shadow - Color Burn': ('blendColorBurn', None, None),
-               'Highlight': ('highlightOpacity', 'highlightColor', 'highlight'),
-               'Toon lines': ('lineOpacity', 'lineColor', None),
-               'Bold outlines': ('boldOpacity', 'boldColor', None),
-               'Assembly stroke': ('assemblyOpacity', 'assemblyColor', 'assemblyStroke')}
-# opacities that older PSDs carry in the layer pixels
-PULL_BAKED = ('highlightOpacity', 'lineOpacity', 'boldOpacity', 'assemblyOpacity')
-
-
-def _look_from(r):
-    """Settings from a read PSD ({layers, instructions}), or None when it isn't an Inkwell one."""
-    layers = (r or {}).get('layers') or {}
-    stored = {}
-    m = re.match(r'(?:Inkwell|NPRender) (\{.*\})\s*$', (r or {}).get('instructions') or '', re.S)
-    if m:
-        try:
-            stored = json.loads(m.group(1))
-        except ValueError:
-            log.warn('the settings stored in the PSD could not be read: layers only')
-    if not m and not any(k.startswith('Shadow - ') for k in layers):
-        return None
-    look = stored.get('look') if isinstance(stored.get('look'), dict) else None
-    out = {k: v for k, v in (look or {}).items() if k in prefs.LOOK}
-    for name, (okey, ckey, switch) in PULL_LAYERS.items():
-        L = layers.get(name)
-        if not L:
-            continue
-        op = float(L['opacity']) if L['visible'] else 0.0
-        if switch and not L['visible']:
-            out[switch] = False                       # hidden = off; its opacity stays for next time
-        elif look is None:
-            out[okey] = float(round(op * (float(stored.get(okey, 1.0)) if okey in PULL_BAKED else 1.0)))
-        elif abs(op - min(100.0, float(look.get(okey, 100.0)))) > 0.3:
-            out[okey] = float(round(op))              # only if it was moved: PSDs store 256 steps
-        if ckey and L.get('color'):
-            out[ckey] = L['color']
-    glow = layers.get('Emissive glow')
-    if glow and look:
-        if not glow['visible']:
-            out['glowPx'] = 0.0
-        elif glow['opacity'] < 99.7:                  # the glow layer is drawn at its strength
-            out['glowStrength'] = float(round(float(look.get('glowStrength', 60.0)) * glow['opacity'] / 100.0))
-    return out or None
-
-
 def _apply_look(look, source):
-    for k, v in look.items():
-        prefs.set_value(k, v)
+    prefs.update(look)
     push_all()
     log.info('pulled %d settings from %s' % (len(look), source))
     status('Pulled the look from %s' % os.path.basename(source or 'Photoshop'), 'success')
@@ -505,7 +485,7 @@ def pull_look(pick=False):
     """pick: go straight to the file dialog. The dialog opens from the custom event, not from the
     palette's own message handler."""
     def fire(**d):
-        app.fireCustomEvent(PS_DONE_ID + 'Pull', json.dumps(d))
+        app.fireCustomEvent(PULL_ID, json.dumps(d))
 
     def work():
         try:
@@ -544,7 +524,7 @@ def _pick_psd(why):
         return
     path = dlg.filename
     try:
-        look = _look_from(psdread.read(path))
+        look = psdread.look_from(psdread.read(path), prefs.LOOK)
     except Exception:
         log.error('reading %s failed' % path)
         status('Could not read %s: see the Text Commands window.' % os.path.basename(path), 'error')
@@ -560,7 +540,7 @@ class _PullDone(adsk.core.CustomEventHandler):
         try:
             d = json.loads(args.additionalInfo)
             if 'doc' in d:
-                look = _look_from(d['doc'])
+                look = psdread.look_from(d['doc'], prefs.LOOK)
                 if look:
                     _apply_look(look, d['doc'].get('path'))
                     return
@@ -656,14 +636,15 @@ def _pick_windows(current):
     return '#%02x%02x%02x' % (v & 255, (v >> 8) & 255, (v >> 16) & 255)
 
 
-# The fast path on macOS: a tiny Swift helper (tools/colorpicker.swift) that opens the colour
+# The fast path on macOS: a tiny Swift helper (native/colorpicker.swift) that opens the colour
 # panel itself. osascript's `choose color` needs `activate` to come to the front, and that alone
 # takes ~2 s; the helper opens in a fraction of a second and streams the colour live while you
 # drag, so the swatch (and a later Update) follow the panel. Built once with swiftc into
 # prefs.base_dir()/bin, on a thread at start-up; until it exists, osascript is the fallback.
 PICKER_SRC = os.path.join(HERE, 'native', 'colorpicker.swift')
 PICK_TITLES = {'lineColor': 'Toon line color', 'boldColor': 'Bold outline color',
-               'assemblyColor': 'Assembly stroke color', 'shadowTint': 'Shadow tint'}
+               'assemblyColor': 'Assembly stroke color', 'highlightColor': 'Highlight color',
+               'shadowTint': 'Shadow tint'}
 _picker_proc = None
 
 
@@ -766,31 +747,34 @@ def _on_close(d):
         pal.isVisible = False
 
 
+def _on_hover(d):
+    """The cursor entered or left the palette (or it lost focus)."""
+    selguard.set_hover(d['on'])
+    if d['on']:
+        snapshot_selection()
+        send_doc_flags()
+        _frame_back()                                      # it's taken down for a save (_DocLeaving)
+
+
 def _on_clear_cache(d):
     doc = app.activeDocument
     if not doc:
         return
-    cdir = prefs.cache_dir(doc)
-    for name in ('meshcache', 'scene.blend', 'signature.txt'):
-        p = os.path.join(cdir, name)
-        if os.path.isdir(p):
-            shutil.rmtree(p, ignore_errors=True)
-        elif os.path.exists(p):
-            os.remove(p)
-    log.info('mesh cache cleared for %s' % doc.name)
-    status('Mesh cache cleared: the next Render re-meshes every body.', 'success')
+    if job.Job.running:
+        status('A render is using the cache: clear it when that has finished.', 'warning'); return
+    shutil.rmtree(prefs.cache_dir(doc), ignore_errors=True)
+    log.info('cache cleared for %s' % doc.name)
+    status('Cache cleared: the next Render re-meshes every body.', 'success')
     push_all()
 
 
 ACTIONS = {
     'ready': _on_ready,
-    'refresh': lambda d: push_all(),
     'setFlag': _on_set_flag,
     'setPref': _on_set_pref,
+    'setPrefs': lambda d: prefs.update(d['values']),
     'pullLook': lambda d: pull_look(bool(d.get('pick'))),
-    'docFlags': lambda d: _send_doc_flags(),
-    'selSnapshot': lambda d: snapshot_selection(),
-    'selGuard': lambda d: selguard.set_hover(d.get('on')),
+    'hover': _on_hover,
     'pickColor': _on_pick_color,
     'render': lambda d: start_render(d.get('mode', 'full')),
     'cancel': _on_cancel,
@@ -829,15 +813,53 @@ class _Closed(adsk.core.UserInterfaceGeneralEventHandler):
             log.error('palette closed handler failed')
 
 
+_view_left = None                        # the view when the frame was taken down; None while it's up
+
+
+def _view_key():
+    c = app.activeViewport.camera
+    return [round(v, 4) for p in (c.eye, c.target, c.upVector) for v in (p.x, p.y, p.z)] + [round(c.viewExtents, 4)]
+
+
+def _frame_back():
+    global _view_left
+    _view_left = None
+    frame.ensure(prefs.load())
+
+
+class _DocLeaving(adsk.core.DocumentEventHandler):
+    """A document is about to be saved or closed: take the frame down first. Fusion writes custom
+    graphics into the file (whatever the docs say): reopened, the bars sat stuck at the model's origin,
+    in no graphics group, so nothing could delete them (2026-12-22). Drawing them again marks the
+    document as changed, so they don't come straight back after a save, only once they're needed: the
+    view moves (_Poll), the cursor enters the palette or another document is activated."""
+    def notify(self, args):
+        global _view_left
+        try:
+            frame.clear()
+            _view_left = _view_key()
+        except Exception:
+            log.error('taking the frame down failed')
+
+
 class _DocActivated(adsk.core.DocumentEventHandler):
     def notify(self, args):
+        global _view_left
         try:
             pal = palette()
             if pal and pal.isVisible:        # closed palette: stay silent
                 push_all()
                 frame.draw(prefs.load())
+                _view_left = None
         except Exception:
             log.error('document activated handler failed')
+
+
+def _confirm_export(cdir):
+    """Blender has rendered the export: its fingerprint now counts (see _signature_file)."""
+    pending = _signature_file(cdir, pending=True)
+    if os.path.exists(pending):
+        os.replace(pending, _signature_file(cdir))
 
 
 class _JobDone(adsk.core.CustomEventHandler):
@@ -845,20 +867,22 @@ class _JobDone(adsk.core.CustomEventHandler):
         try:
             res = json.loads(args.additionalInfo)
             send('busy', {'busy': False})
-            if res.get('ok'):
+            if res['ok']:
                 out = res['info']['out']
+                _confirm_export(res['info']['cache'])
                 how = 'Recomposited' if res['info'].get('recomposite') else 'Done'
                 log.info('render done in %.1fs: %s' % (res['secs'], out))
-                p = prefs.load()
-                if p.get('outputFormat') == 'psd':
-                    psd = os.path.splitext(out)[0] + '.psd'
-                    status('%s in %.1fs: %s + PSD' % (how, res['secs'], os.path.basename(out)), 'success')
-                    if p.get('openWhenDone') and os.path.exists(psd):
-                        open_path(psd)
-                else:
-                    status('%s in %.1fs: %s' % (how, res['secs'], os.path.basename(out)), 'success')
-                    if p.get('openWhenDone'):
-                        open_path(out)
+                psd = os.path.splitext(out)[0] + '.psd'
+                has_psd = os.path.exists(psd)
+                status('%s in %.1fs: %s%s' % (how, res['secs'], os.path.basename(out), ' + PSD' if has_psd else ''), 'success')
+                if prefs.load()['openWhenDone']:
+                    open_path(psd if has_psd else out)
+            elif res.get('stopped') == 'cancelled':
+                log.info('render cancelled')
+                status('Render cancelled.')
+            elif res.get('stopped') == 'timeout':
+                log.warn('render stopped: over %d min' % (job.TIMEOUT // 60))
+                status('Render stopped: it took over %d minutes. Try Draft, or a smaller size.' % (job.TIMEOUT // 60), 'error')
             else:
                 log.warn('render failed: %s' % (res.get('log') or '')[-2000:])
                 status('Render failed. ' + (res.get('log') or '')[-400:], 'error')
@@ -879,19 +903,18 @@ class _Progress(adsk.core.CustomEventHandler):
             log.debug('progress update skipped')
 
 
-_vp_size = None
+_vp_size = None                          # last viewport size sent to the palette
 
 
 class _Poll(adsk.core.CustomEventHandler):
     """Fusion has no visibility-changed event: compare a cheap tree signature and resend the tree
     when the light bulbs, names or structure changed."""
     def notify(self, args):
-        global _tree_sig
+        global _tree_sig, _vp_size
         try:
             pal = palette()
             if not (pal and pal.isVisible):
                 return
-            global _vp_size
             vp = app.activeViewport
             if vp and [vp.width, vp.height] != _vp_size:       # window or panels resized: new shape
                 _vp_size = [vp.width, vp.height]
@@ -900,13 +923,27 @@ class _Poll(adsk.core.CustomEventHandler):
             des = model.active_design()
             if not des:
                 return
+            if _view_left is not None and _view_key() != _view_left:
+                _frame_back()
             sig = model.tree_signature(des)
             if sig != _tree_sig:
                 _tree_sig = sig
                 send('tree', {'tree': model.tree(des)})
-                _send_doc_flags()
+                send_doc_flags(now=True)
         except Exception:
             log.debug('tree poll skipped')               # e.g. mid-recompute; next tick retries
+
+
+def start_poll():
+    global _poll_stop
+    stop_poll()
+    _poll_stop = threading.Event()
+    threading.Thread(target=_poll_loop, args=(_poll_stop,), daemon=True, name='InkwellPoll').start()
+
+
+def stop_poll():
+    if _poll_stop:
+        _poll_stop.set()                                   # the thread exits before its next fire
 
 
 def _poll_loop(stop_ev):
@@ -988,7 +1025,7 @@ def _cleanup():
     d = ui.commandDefinitions.itemById(CMD_ID)
     if d:
         d.deleteMe()
-    for eid in (EVENT_ID, POLL_ID, PROGRESS_ID, PINS_ID, CAPTURE_ID, COLOR_ID, PS_DONE_ID + 'Pull'):
+    for eid in (EVENT_ID, POLL_ID, PROGRESS_ID, PINS_ID, CAPTURE_ID, COLOR_ID, PULL_ID):
         try:
             app.unregisterCustomEvent(eid)
         except Exception:
@@ -1011,33 +1048,30 @@ def start():
         app.fireCustomEvent(PINS_ID, '')
     except Exception:
         log.error('toolbar pin restore failed')
-    ev = app.registerCustomEvent(EVENT_ID)
-    _add(ev, _JobDone())
+    _add(app.registerCustomEvent(EVENT_ID), _JobDone())
     _add(app.documentActivated, _DocActivated())
+    _add(app.documentSaving, _DocLeaving())
+    _add(app.documentClosing, _DocLeaving())
     _add(app.registerCustomEvent(PROGRESS_ID), _Progress())
     _add(app.registerCustomEvent(CAPTURE_ID), _CaptureEvent())
     _add(app.registerCustomEvent(COLOR_ID), _ColorPicked())
-    _add(app.registerCustomEvent(PS_DONE_ID + 'Pull'), _PullDone())
-    _add(ui.commandTerminated, _CaptureCommandDone())
-    pev = app.registerCustomEvent(POLL_ID)
-    _add(pev, _Poll())
-    global _poll_stop
-    _poll_stop = threading.Event()
-    threading.Thread(target=_poll_loop, args=(_poll_stop,), daemon=True, name='InkwellPoll').start()
+    _add(app.registerCustomEvent(PULL_ID), _PullDone())
+    _add(app.registerCustomEvent(POLL_ID), _Poll())
     threading.Thread(target=build_picker, daemon=True, name='InkwellPickerBuild').start()
     selguard.recover()
     log.info('started')
 
 
 def stop():
+    global _capture_next
     try:
         save_pin()                                         # before _cleanup() deletes the button
     except Exception:
         log.error('saving the toolbar pin failed')
-    if _poll_stop:
-        _poll_stop.set()                                   # thread exits before its next fire
+    stop_poll()
     if job.Job.running:
         job.Job.running.cancel()
+    _capture_next = None
     pal = palette()
     if pal:
         _save_position(pal)

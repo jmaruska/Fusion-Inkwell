@@ -1,7 +1,7 @@
-"""Selection guard: while the cursor is over the palette's buttons, and while a capture is in
-flight, nothing in the viewport can be selected or pre-highlighted. A click on a palette button
-can fall through to the viewport and select (or hover-highlight) the part behind it, and the
-Fusion-shading capture then bakes the highlight into the render.
+"""Selection guard: while the cursor is over the palette, and while a capture is in flight,
+nothing in the viewport can be selected or pre-highlighted. A click on a palette button can fall
+through to the viewport and select (or hover-highlight) the part behind it, and the Fusion-shading
+capture then bakes the highlight into the render.
 
 It works through Fusion's Selection Filters list (Select > Selection Filters): 'Select All' off
 clears every filter; the saved states are put back afterwards. Existing selections are untouched.
@@ -77,7 +77,7 @@ def _update():
 
 
 def set_hover(on):
-    """The cursor entered / left the palette's buttons."""
+    """The cursor entered / left the palette."""
     global _hover
     _hover = bool(on)
     _update()

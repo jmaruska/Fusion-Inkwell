@@ -54,9 +54,8 @@ svg { width: 16px; height: 16px; flex: none; }
 .seg button:hover { color: var(--text); background: var(--halo-hover); }
 .seg button.on { background: var(--solid); color: #ffffff; }
 
-/* older label/control rows (Settings paths) */
-.field { display: grid; grid-template-columns: 1fr 128px; align-items: center; gap: var(--sp-s); min-height: 28px; }
-.field.col { grid-template-columns: 1fr; gap: var(--sp-xs); margin-top: var(--sp-xs); color: var(--text-dim); }
+/* paths (Settings): label over a full-width field */
+.field.col { display: grid; align-items: center; min-height: 28px; grid-template-columns: 1fr; gap: var(--sp-xs); margin-top: var(--sp-xs); color: var(--text-dim); }
 .field.col.path { grid-template-columns: 1fr auto; }
 .field.col.path > .caption-label { grid-column: 1 / -1; }
 .pair { display: flex; align-items: center; gap: var(--sp-xs); color: var(--text-dim); }
@@ -70,7 +69,7 @@ input[type=number], input[type=text], select {
 input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 input[type=number]:hover, input[type=text]:hover, select:hover { border-bottom-color: var(--border-base); }
 input[type=number]:focus, input[type=text]:focus, select:focus { border-bottom-color: var(--accent); box-shadow: none; }
-input:invalid, input.invalid { border-bottom-color: var(--error) !important; }
+input:invalid { border-bottom-color: var(--error) !important; }
 input::placeholder { color: var(--text-faint); }
 input[type=text] { text-overflow: ellipsis; }
 select { padding-right: 20px; cursor: pointer;
@@ -122,7 +121,7 @@ input[type=checkbox]:indeterminate::after { content: ''; width: 6px; height: 0; 
 /* Color look presets: name field spans the slider column, Save sits in the number column */
 .look-save input[type=text] { min-width: 0; }
 .look-save button, #lookDeleteRow button { padding: 3px 8px; }
-.prop[hidden], [hidden] { display: none !important; }
+[hidden] { display: none !important; }
 #lookDeleteNote { color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #customHeight { white-space: nowrap; }
 /* Pull look + its file button: spans slider + number columns, right aligned */

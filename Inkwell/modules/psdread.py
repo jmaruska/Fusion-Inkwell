@@ -1,7 +1,8 @@
 """Reads the look back out of an Inkwell PSD without Photoshop: each layer's name, opacity,
 visibility and Solid Color fill, plus File Info > Instructions (where Inkwell stores its settings).
-Pixels are skipped. Standard library only (Fusion's Python has no numpy)."""
-import colorsys, html, re, struct
+Pixels are skipped. look_from() turns that, or the same facts from a document open in Photoshop, back
+into settings. Standard library only (Fusion's Python has no numpy)."""
+import colorsys, html, json, re, struct
 
 
 class _R:
@@ -154,3 +155,54 @@ def read(path):
                 break
             r.take(n + (-n % 4))
     return {'layers': layers, 'instructions': ins}
+
+
+# ------------------------------------------------------------------ layers -> settings
+# (blender/composite.py psd_stack() names the layers)
+# layer -> (opacity setting, colour setting, the switch that hiding the layer turns off)
+PULL_LAYERS = {'Flat color': ('flatMix', None, None),
+               'Shadow - Multiply': ('blendMultiply', None, None),
+               'Shadow - Linear Burn': ('blendLinearBurn', None, None),
+               'Shadow - Color Burn': ('blendColorBurn', None, None),
+               'Highlight': ('highlightOpacity', 'highlightColor', 'highlight'),
+               'Toon lines': ('lineOpacity', 'lineColor', None),
+               'Bold outlines': ('boldOpacity', 'boldColor', None),
+               'Assembly stroke': ('assemblyOpacity', 'assemblyColor', 'assemblyStroke')}
+# opacities that older PSDs carry in the layer pixels
+PULL_BAKED = ('highlightOpacity', 'lineOpacity', 'boldOpacity', 'assemblyOpacity')
+
+
+def look_from(r, keys):
+    """The settings (those in keys) of a PSD as read() describes it, or None when it isn't an Inkwell one."""
+    layers = r.get('layers') or {}
+    stored = {}
+    m = re.match(r'(?:Inkwell|NPRender) (\{.*\})\s*$', r.get('instructions') or '', re.S)
+    if m:
+        try:
+            stored = json.loads(m.group(1))
+        except ValueError:
+            pass                                      # damaged: the layers alone
+    if not m and not any(k.startswith('Shadow - ') for k in layers):
+        return None
+    look = stored.get('look') if isinstance(stored.get('look'), dict) else None
+    out = {k: v for k, v in (look or {}).items() if k in keys}
+    for name, (okey, ckey, switch) in PULL_LAYERS.items():
+        L = layers.get(name)
+        if not L:
+            continue
+        op = float(L['opacity']) if L['visible'] else 0.0
+        if switch and not L['visible']:
+            out[switch] = False                       # hidden = off; its opacity stays for next time
+        elif look is None:
+            out[okey] = float(round(op * (float(stored.get(okey, 1.0)) if okey in PULL_BAKED else 1.0)))
+        elif abs(op - min(100.0, float(look.get(okey, 100.0)))) > 0.3:
+            out[okey] = float(round(op))              # only if it was moved: PSDs store 256 steps
+        if ckey and L.get('color'):
+            out[ckey] = L['color']
+    glow = layers.get('Emissive glow')
+    if glow and look:
+        if not glow['visible']:
+            out['glowPx'] = 0.0
+        elif glow['opacity'] < 99.7:                  # the glow layer is drawn at its strength
+            out['glowStrength'] = float(round(float(look.get('glowStrength', 60.0)) * glow['opacity'] / 100.0))
+    return out or None
