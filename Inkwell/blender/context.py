@@ -11,7 +11,9 @@ DONE_MARK = 'NPR_RENDER_DONE'            # modules/job.py looks for these two
 PROGRESS_MARK = 'NPR_PROGRESS '
 
 _argv = sys.argv[sys.argv.index('--') + 1:]
-job = json.load(open(_argv[_argv.index('--job') + 1]))
+JOB_PATH = _argv[_argv.index('--job') + 1]
+LINES_KEY = _argv[_argv.index('--lines') + 1] if '--lines' in _argv else None     # set: draw only the lines (render.py)
+job = json.load(open(JOB_PATH))
 W, H = int(job['width']), int(job['height'])
 PX = H / 1080.0
 ALBEDO, SKY = 0.94, 1.0                  # Rhino Arctic: 240 grey under a uniform white sky
@@ -25,11 +27,16 @@ def progress(frac, label):
 
 def done(outlines, **extra):
     print(DONE_MARK + json.dumps(dict({'out': job['out'], 'cache': os.path.dirname(job['blend']), 'width': W, 'height': H,
-                                       'bold': outlines}, **extra)))
+                                       'bold': outlines, 'stages': STAGES}, **extra)))
+
+
+STAGES = []
 
 
 def tlog(msg):
-    print('NPR t=%.1fs %s' % (time.time() - T0, msg))
+    """How far along we are; the add-in logs these with the result."""
+    STAGES.append('%.1fs %s' % (time.time() - T0, msg))
+    print('NPR t=' + STAGES[-1], flush=True)
 
 
 # ---------------------------------------------------------------- colour

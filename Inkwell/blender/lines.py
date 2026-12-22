@@ -38,6 +38,7 @@ def add_lines(name, collection, weight_px, frame_h, color, inner=True, silhouett
     bpy.ops.object.grease_pencil_add(type='LINEART_SCENE')
     gp = bpy.context.view_layer.objects.active
     gp.name = name
+    gp.use_grease_pencil_lights = False                  # ink: the key light tinted where toon and bold strokes meet
     ink = _ink(color)
     gp.data.materials.clear(); gp.data.materials.append(ink)
     mod = [m for m in gp.modifiers if 'LINEART' in m.type][0]

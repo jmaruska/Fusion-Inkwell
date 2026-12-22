@@ -872,6 +872,7 @@ class _JobDone(adsk.core.CustomEventHandler):
                 _confirm_export(res['info']['cache'])
                 how = 'Recomposited' if res['info'].get('recomposite') else 'Done'
                 log.info('render done in %.1fs: %s' % (res['secs'], out))
+                log.debug('stages: ' + '; '.join(res['info']['stages']))
                 psd = os.path.splitext(out)[0] + '.psd'
                 has_psd = os.path.exists(psd)
                 status('%s in %.1fs: %s%s' % (how, res['secs'], os.path.basename(out), ' + PSD' if has_psd else ''), 'success')

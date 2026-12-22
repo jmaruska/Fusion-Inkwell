@@ -23,7 +23,7 @@ post-processing. (Formerly *NPRender*.)
 | Button | What it does |
 |---|---|
 | **Render** | Exports the visible geometry and camera, builds the Blender scene and renders. |
-| **Update** | Uses the last export with the current view, checkboxes and settings: no geometry export. If only look settings changed (shadow blend and color, highlight, glow, flat mix, strokes, background, format), it just redoes the composite: about 2 s. The button that fits is the solid one: a warning shows when the model has changed since the export, and Render takes over. After a cancelled or failed Render, Update does a full render. |
+| **Update** | Uses the last export with the current view, checkboxes and settings: no geometry export. It redoes only what the change affects: the image (light, AO strength, samples, denoise), the toon lines (widths, intersections, crease angle), both (a new view), or just the composite (shadow blend and color, highlight, glow, flat mix, colors, opacities, background, format). The button that fits is the solid one: a warning shows when the model has changed since the export, and Render takes over. After a cancelled or failed Render, Update does a full render. |
 
 ## The palette
 Six tabs. The middle four match the per-part checkboxes on the Parts tab.
@@ -77,7 +77,8 @@ Photoshop. Not read back: Color Overlay effects, adjustment layers and painted c
   highlight / emissive AOVs) for Cycles (sky light only = true AO, plus a soft camera-relative key);
   `lines.py` renders the Line Art strokes in their own pass; `composite.py` puts the picture together in
   numpy: color base, shadow blend, highlight, glow, lines, bold outlines and background; `psdwriter.py`
-  writes the PSD. The render is kept, so an Update that only changes the look skips straight to the composite.
+  writes the PSD. The image uses the GPU and the toon lines the CPU, so the lines run at the same time, in a
+  second Blender. Both are kept, so an Update remakes only the half its changes affect.
 - Framing: the render is a centered crop of the viewport with the chosen aspect, never anything
   beyond the screen edges. Orthographic frame height = `viewExtents`; perspective vertical FOV =
   `perspectiveAngle`.
