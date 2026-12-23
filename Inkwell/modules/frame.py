@@ -1,11 +1,10 @@
-"""Render framing: the render is a centred crop of the viewport with the chosen aspect, never
+"""Render framing: the render is a centered crop of the viewport with the chosen aspect, never
 anything beyond the screen edges. The viewport shows the crop with dimmed letterbox / pillarbox
 panels (adapted from CameraTools' overlay_utils: screen billboards placed from the upper-left
 view corner)."""
 import adsk.core, adsk.fusion, sys
 from . import log
-
-app = adsk.core.Application.get()
+from .bridge import add, app
 
 GROUP_ID = 'Inkwell_Frame'
 ASPECTS = {'16:9': 16 / 9, '3:2': 3 / 2, '4:3': 4 / 3, '1:1': 1.0, '4:5': 4 / 5, '9:16': 9 / 16}
@@ -14,7 +13,7 @@ MASK_OPACITY = 1.0
 
 
 def fit_rect(vw, vh, aspect):
-    """Largest centred rectangle of `aspect` (w/h) inside vw x vh: (x, y, w, h)."""
+    """Largest centered rectangle of `aspect` (w/h) inside vw x vh: (x, y, w, h)."""
     if not aspect or abs(vw / float(vh) - aspect) < 1e-3:
         return 0.0, 0.0, float(vw), float(vh)
     if vw / float(vh) > aspect:                       # pillarbox: full height
@@ -104,6 +103,8 @@ def _panel(group, x, y, w, h, scale):
 
 def ensure(p):
     """Draw the frame if the active document doesn't have it."""
+    global _view_left
+    _view_left = None
     gs = _groups()
     if gs is not None and not any(gs.item(i).id == GROUP_ID for i in range(gs.count)):
         draw(p)
@@ -111,6 +112,8 @@ def ensure(p):
 
 def draw(p):
     """Redraw the letterbox / pillarbox for the render's aspect (nothing for 'viewport')."""
+    global _view_left
+    _view_left = None
     clear()
     a = ASPECTS.get(p['aspect'])
     if not a or not p['showFrame']:
@@ -133,3 +136,41 @@ def draw(p):
         _panel(g, 0, 0, x, vh, s)
         _panel(g, x + w, 0, vw - (x + w), vh, s)
     vp.refresh()
+
+
+# ------------------------------------------------------------------ out of the way of a save
+_view_left = None                        # the view when the frame was taken down; None while it's up
+
+
+def _view_key():
+    c = app.activeViewport.camera
+    return [round(v, 4) for p in (c.eye, c.target, c.upVector) for v in (p.x, p.y, p.z)] + [round(c.viewExtents, 4)]
+
+
+def due_back():
+    """Taken down for a save, and the view has moved since."""
+    return _view_left is not None and _view_key() != _view_left
+
+
+class _DocLeaving(adsk.core.DocumentEventHandler):
+    """A document is about to be saved or closed: take the frame down first. Fusion writes custom
+    graphics into the file (whatever the docs say): reopened, the bars sat stuck at the model's origin,
+    in no graphics group, so nothing could delete them (2026-12-22). Drawing them again marks the
+    document as changed, so they don't come straight back after a save, only once they're needed: the
+    view moves (due_back), the cursor enters the palette or another document is activated."""
+    def notify(self, args):
+        global _view_left
+        try:
+            clear()
+            _view_left = _view_key()
+        except Exception:
+            log.error('taking the frame down failed')
+
+
+def start():
+    add(app.documentSaving, _DocLeaving())
+    add(app.documentClosing, _DocLeaving())
+
+
+def stop():
+    clear()

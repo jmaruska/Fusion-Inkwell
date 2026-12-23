@@ -102,8 +102,11 @@ Settings, looks and caches live in `~/Library/Application Support/Autodesk/Inkwe
   ```
   Inkwell/
     Inkwell.py, Inkwell.manifest   entry point: starts and stops modules/
-    modules/    the add-in (Python, runs in Fusion): ui.py owns the command, palette and jobs;
-                model, exporter, prefs, job, frame (framing overlay), psdread (Pull look), selguard, log
+    modules/    the add-in (Python, runs in Fusion):
+                ui (the palette and its actions), state (what it shows), toolbar (the button and its pin),
+                bridge (messages to the palette, event handlers)
+                renders (a render, click to picture), model, exporter, capture (Fusion shading), job (Blender)
+                frame (framing overlay), picker (colors), pull + psdread (Pull look), prefs, selguard, log
     blender/    runs inside Blender: render.py (entry point), context (job, camera, color helpers),
                 build (scene), lines, composite, psdwriter
     assets/     palette/ (the HTML page; weave.css holds every color token), icons/
