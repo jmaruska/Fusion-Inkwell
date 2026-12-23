@@ -1,12 +1,15 @@
 """The 2D half of a render, in numpy (display-space sRGB, 0-1): base colour, shadow blend, highlight,
 emissives and glow, toon lines, bold outlines and the assembly stroke; then the PNG and the PSD.
-Everything here comes from the EXR and the line coverages, so look changes redo only this."""
-import json, math, os
+Everything here comes from the EXR and the line coverages, so look changes redo only this. The work
+runs in strips of rows on every core: @by_rows for what looks at one pixel at a time, _with_margin
+for the filters, which also need the rows around a strip."""
+import json, math, os, threading
 import numpy as np
 import OpenImageIO as oiio
 
 import psdwriter
 from context import H, PX, W, hex_srgb, job, smoothstep, tlog, to_srgb
+from parallel import STRIP, by_rows, each, join, strips
 
 LINE_ART_WIDTH = 0.75    # Line Art renders ~0.75x its nominal width; 2D outlines match it so equal numbers look equal
 
@@ -33,8 +36,13 @@ def aov(ch, name):
 
 def color_aov(ch, name, cover):
     """A colour AOV as sRGB. AOVs are coverage-weighted at edges: divide the coverage out."""
-    raw = np.stack([ch[name + '.R'], ch[name + '.G'], ch[name + '.B']], -1)
-    return to_srgb(np.clip(raw / np.maximum(cover, 1e-4), 0, 1))
+    return _uncovered(ch[name + '.R'], ch[name + '.G'], ch[name + '.B'], cover)
+
+
+@by_rows
+def _uncovered(r, g, b, cover, gain=1.0):
+    """Coverage-weighted scene-linear channels -> straight sRGB."""
+    return to_srgb(np.stack([r, g, b], -1) / np.maximum(cover, 1e-4) * gain)
 
 
 # PNG alpha is straight. OpenImageIO assumes premultiplied and divides the colour by alpha on the way
@@ -55,24 +63,47 @@ def write_png(path, img):
     out.open(path, spec); out.write_image(img); out.close()
 
 
-def to8(x):
+@by_rows
+def to8(*parts):
+    """0-1 images -> 8-bit, their channels side by side."""
+    x = parts[0] if len(parts) == 1 else np.concatenate(parts, -1)
     return (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
+@by_rows
 def over_white(rgb, a):
     return rgb * a + (1 - a)
 
 
+@by_rows
+def painted(rgb, color, cover):
+    """A colour (one, or an image) painted over an image, not adding alpha."""
+    return rgb * (1 - cover) + color * cover
+
+
+@by_rows
 def off_white(img, a):
     """The straight colour that gives img when composited over white with alpha a."""
     return np.clip((img - (1 - a)) / np.maximum(a, 1e-6), 0, 1)
 
 
 # ---------------------------------------------------------------- filters
+def _with_margin(fn, arr, r):
+    """fn (a filter that looks r px around each pixel) in strips, each given r more rows either side."""
+    def one(s):
+        top = max(0, s.start - r)
+        return fn(arr[top:s.stop + r])[s.start - top:s.stop - top]
+    return join(each(one, strips(arr.shape[0], max(STRIP, 4 * r))))
+
+
 def dilate(arr, r, op=np.maximum):
     """Octagonal (near-round) dilation by r px. op=np.minimum dilates a min-field (depth)."""
-    a = arr.copy()
-    for i in range(int(round(r))):
+    r = int(round(r))
+    return _with_margin(lambda a: _dilate(a, r, op), arr, r)
+
+
+def _dilate(a, r, op):
+    for i in range(r):
         b = a.copy()
         b[1:, :] = op(b[1:, :], a[:-1, :]); b[:-1, :] = op(b[:-1, :], a[1:, :])
         b[:, 1:] = op(b[:, 1:], a[:, :-1]); b[:, :-1] = op(b[:, :-1], a[:, 1:])
@@ -86,11 +117,14 @@ def dilate(arr, r, op=np.maximum):
 def box_blur(img, r):
     """Box blur by r px (summed-area table): smooths the local colour so edges and texture don't speckle."""
     r = int(max(1, r))
-    p = np.pad(img, ((r + 1, r), (r + 1, r), (0, 0)), mode='edge').astype(np.float64)
-    c = p.cumsum(0).cumsum(1)
     k = 2 * r + 1
-    out = c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]
-    return (out / (k * k)).astype(np.float32)
+    p = np.pad(img, ((r + 1, r), (r + 1, r), (0, 0)), mode='edge')
+
+    def one(s):
+        c = p[s.start:s.stop + k].astype(np.float64).cumsum(0)
+        c = (c[k:] - c[:-k]).cumsum(1)
+        return ((c[:, k:] - c[:, :-k]) / (k * k)).astype(np.float32)
+    return join(each(one, strips(img.shape[0], max(STRIP, 2 * k))))
 
 
 # ---------------------------------------------------------------- shadow colour and blend
@@ -110,7 +144,7 @@ def shadow_tint(N, tint):
     L = float(T.mean())
     if abs(L - 0.5) < 1e-6 and np.allclose(T, L):
         return N
-    e = np.log(T) / np.log(L) if 0.02 < L < 0.98 else np.ones(3, np.float32)
+    e = np.log(T) / math.log(L) if 0.02 < L < 0.98 else np.ones(3, np.float32)
     e = 1 + (e - 1) * shadow_weight(N)                   # shadows only
     return np.power(np.clip(N, 1e-6, 1), e)
 
@@ -118,11 +152,10 @@ def shadow_tint(N, tint):
 WARM_BIAS = 0.5
 
 
-def local_tint_exponents(B, strength, hue_shift, target=330.0):
-    """Per-pixel shadow tint taken from Fusion's own colour: a muted version of the local hue,
+def local_tint_exponents(C, strength, hue_shift, target=330.0):
+    """Per-pixel shadow tint taken from the base colour C (smoothed): a muted version of the local hue,
     shifted toward red-magenta (blue -> purple, amber -> red, as painters shade). Returns per-pixel,
     per-channel exponents for shadow_tint's power law; neutral pixels (white, grey) get 1."""
-    C = box_blur(B, max(2, B.shape[0] / 400.0))
     mx = C.max(-1); mn = C.min(-1); d = mx - mn
     r_, g_, b_ = C[..., 0], C[..., 1], C[..., 2]
     h = np.zeros_like(mx)
@@ -151,10 +184,15 @@ def blend_shadows(B, N):
     """The base colour B with the AO layer N blended over it, display space. Each blend mode's change
     to B is scaled by its strength and the changes are added, so the mix is independent of order; 0%
     everywhere = the base alone. Returns (the result, N with its shadow colours on)."""
+    local = float(job.get('shadowLocal', 0.0)) > 0
+    return _blend_shadows(B, N, box_blur(B, max(2, B.shape[0] / 400.0)) if local else None)
+
+
+@by_rows
+def _blend_shadows(B, N, smooth):
     N = shadow_tint(N, hex_srgb(job.get('shadowTint') or '#808080'))
-    ls = float(job.get('shadowLocal', 0.0))
-    if ls > 0:                                        # local shadow colour, on top of the global tint
-        e = local_tint_exponents(B, ls, float(job.get('shadowHueShift', 30.0)))
+    if smooth is not None:                            # local shadow colour, on top of the global tint
+        e = local_tint_exponents(smooth, float(job['shadowLocal']), float(job.get('shadowHueShift', 30.0)))
         N = np.power(np.clip(N, 1e-6, 1), 1 + (e - 1) * shadow_weight(N))   # shadows only
     modes = {'multiply': B * N,
              'linearBurn': np.clip(B + N - 1, 0, 1),
@@ -175,9 +213,8 @@ class Picture:
     def __init__(self, ch):
         self.ch = ch
         self.a = ch['Combined.A'][..., None]
-        rgb = np.stack([ch['Combined.R'], ch['Combined.G'], ch['Combined.B']], -1)
         ev = float(job.get('exposure', 0.0))            # Rhino's Arctic sits ~+0.6 EV: up-facing clips to white
-        self.rgb = to_srgb(rgb / np.maximum(self.a, 1e-6) * (2.0 ** ev))   # EXR is premultiplied scene-linear
+        self.rgb = _uncovered(ch['Combined.R'], ch['Combined.G'], ch['Combined.B'], self.a, 2.0 ** ev)
         obj = aov(ch, 'npr_obj')
         self.has_obj = obj is not None
         self.obj = np.clip(obj if self.has_obj else self.a[..., 0], 0, 1)  # coverage of the parts themselves
@@ -192,7 +229,7 @@ class Picture:
 
     def lay(self, color, cover):
         """Paint a colour over the image (not adding alpha)."""
-        self.rgb = self.rgb * (1 - cover) + color * cover
+        self.rgb = painted(self.rgb, color, cover)
 
     # -------------------------------------------------------- base colour + shadows
     def _fusion_base(self):
@@ -208,7 +245,7 @@ class Picture:
         y0, x0 = (h - H) // 2, (w - W) // 2
         F = F[y0:y0 + H, x0:x0 + W]
         cov = F[..., 3:4] if F.shape[-1] > 3 else np.ones_like(F[..., :1])
-        return np.clip(over_white(F[..., :3], cov), 0, 1), cov
+        return over_white(F[..., :3], cov), cov
 
     def color(self):
         """The base colour, with the AO layer (rendered on white) blended over it. The base is Fusion's
@@ -222,7 +259,7 @@ class Picture:
             self.pixels['fusion'] = off_white(*fusion), fusion[1]
             self.pixels['flat'] = off_white(*flat), cov
             k = min(1.0, float(job.get('flatMix', 0)))
-            base = fusion if k <= 0 else (fusion[0] * (1 - k) + flat[0] * k, np.maximum(fusion[1], cov))
+            base = fusion if k <= 0 else (painted(fusion[0], flat[0], k), np.maximum(fusion[1], cov))
         else:
             base = flat
             self.pixels['color'] = off_white(*base), base[1]
@@ -242,11 +279,10 @@ class Picture:
         spec = aov(self.ch, 'npr_spec')
         if not job.get('highlight') or spec is None:
             return
-        nh = np.clip(spec / np.maximum(self.obj, 1e-4), -1, 1)       # AOV is coverage-weighted at edges
         size = math.radians(max(0.5, float(job.get('highlightSize', 12))))
         soft = max(0.0, min(0.95, float(job.get('highlightSoft', 0.3))))
         lo, hi = math.cos(size * (1 + soft)), math.cos(size * (1 - soft))
-        cover = smoothstep((nh - lo) / max(hi - lo, 1e-6)) * self.obj
+        cover = _highlight_cover(spec, self.obj, lo, hi)
         color = hex_srgb(job.get('highlightColor', '#ffffff'))
         self.lay(color, (cover * float(job.get('highlightOpacity', 0.85)))[..., None])
         self.fills['highlight'] = color, cover
@@ -266,13 +302,8 @@ class Picture:
             gm, gc = m, color * m
             for _ in range(3):                                 # three box blurs ~ a Gaussian
                 gm = box_blur(gm, r); gc = box_blur(gc, r)
-            glow = np.clip(gm * 2.0 * float(job.get('glowStrength', 0.6)), 0, 1)
-            gcol = gc / np.maximum(gm, 1e-6)
-            self.pixels['glow'] = np.clip(gcol, 0, 1), glow
-            # on a transparent background the glow keeps its own alpha
-            P = self.rgb * self.a * (1 - glow) + gcol * glow   # premultiplied 'over'
-            self.a = np.clip(self.a + glow * (1 - self.a), 0, 1)
-            self.rgb = np.where(self.a > 1e-6, P / np.maximum(self.a, 1e-6), self.rgb)
+            self.rgb, self.a, gcol, glow = _glow_over(self.rgb, self.a, gc, gm, 2.0 * float(job.get('glowStrength', 0.6)))
+            self.pixels['glow'] = gcol, glow
         self.lay(color, m)                                     # flat fill, on top of the shading
         self.a = np.maximum(self.a, m)
         self.pixels['emissive'] = color, m
@@ -284,11 +315,8 @@ class Picture:
             return
         toon, bold = lines
         tc, bc = hex_srgb(job.get('lineColor')), hex_srgb(job.get('boldColor'))
-        wt = (toon * float(job.get('lineOpacity', 1.0)))[..., None]
-        wb = (bold * float(job.get('boldOpacity', 1.0)))[..., None]
-        cover = np.clip(wt + wb, 0, 1)
-        self.rgb = self.rgb * (1 - cover) + tc * wt + bc * wb
-        self.a = np.maximum(self.a, cover)
+        self.rgb, self.a = _inked(self.rgb, self.a, toon, float(job.get('lineOpacity', 1.0)), tc,
+                                  bold, float(job.get('boldOpacity', 1.0)), bc)
         if toon.max() > 0:
             self.fills[name] = tc, toon
         if bold.max() > 0:
@@ -335,20 +363,8 @@ class Picture:
         w = max(1.0, width_px)
         r_out, r_in = (int(math.ceil(w / 2)), int(math.floor(w / 2))) if centered else (int(round(w)), 0)
         disk = dilate(cover, r_out)                               # edge included
-        a0 = self.a[..., 0]
-        empty = 1 - a0
-        other = np.clip(a0 - cover, 0, 1)                         # parts behind / lines, not the group
-        if depth is not None:
-            zg = dilate(np.where(cover > 0.5, depth, np.inf), r_out + 1, np.minimum)
-            # skip only what is clearly IN FRONT of the group. Edge pixels carry the group's own depth
-            # (z == zg); requiring 'behind' left the anti-aliased ring un-inked: the white seam.
-            other = other * ((a0 < 0.5) | (depth >= zg * 0.995))
-        f = disk * other * op                                     # share of the pixel to repaint as ink
-        fill = disk * empty * op                                  # empty share the stroke fills (behind)
-        P = self.rgb * self.a * (1 - f / np.maximum(a0, 1e-6))[..., None] + ink * (f + fill)[..., None]
-        self.a = (a0 + fill)[..., None]
-        self.rgb = P / np.maximum(self.a, 1e-6)
-        mask = disk * (other + empty)                             # the whole stroke at 100%, for the PSD
+        zg = None if depth is None else dilate(np.where(cover > 0.5, depth, np.inf), r_out + 1, np.minimum)
+        self.rgb, self.a, mask = _stroked(self.rgb, self.a, cover, disk, depth, zg, ink, op)
         if r_in > 0:                                              # inner half: on top of the group
             inner = cover * dilate(1 - cover, r_in)
             mask = mask + inner
@@ -358,8 +374,49 @@ class Picture:
     def finish(self):
         """The final image, RGBA 8-bit."""
         if job.get('background', 'white') == 'white':
-            return to8(np.concatenate([over_white(self.rgb, self.a), np.ones_like(self.a)], -1))
-        return to8(np.concatenate([self.rgb, self.a], -1))
+            return to8(over_white(self.rgb, self.a), np.ones_like(self.a))
+        return to8(self.rgb, self.a)
+
+
+@by_rows
+def _highlight_cover(spec, obj, lo, hi):
+    nh = np.clip(spec / np.maximum(obj, 1e-4), -1, 1)            # AOV is coverage-weighted at edges
+    return smoothstep((nh - lo) / max(hi - lo, 1e-6)) * obj
+
+
+@by_rows
+def _glow_over(rgb, a, gc, gm, strength):
+    """The blurred emissive (colour x mask gc, mask gm) over the image: (rgb, a, glow colour, glow alpha).
+    On a transparent background the glow keeps its own alpha."""
+    glow = np.clip(gm * strength, 0, 1)
+    gcol = gc / np.maximum(gm, 1e-6)
+    P = rgb * a * (1 - glow) + gcol * glow                       # premultiplied 'over'
+    a = np.clip(a + glow * (1 - a), 0, 1)
+    return np.where(a > 1e-6, P / np.maximum(a, 1e-6), rgb), a, np.clip(gcol, 0, 1), glow
+
+
+@by_rows
+def _inked(rgb, a, toon, toon_opacity, toon_color, bold, bold_opacity, bold_color):
+    wt, wb = (toon * toon_opacity)[..., None], (bold * bold_opacity)[..., None]
+    cover = np.clip(wt + wb, 0, 1)
+    return rgb * (1 - cover) + toon_color * wt + bold_color * wb, np.maximum(a, cover)
+
+
+@by_rows
+def _stroked(rgb, a, cover, disk, depth, group_depth, ink, op):
+    """The outside half of Picture.stroke(): (rgb, a, the whole stroke at 100% for the PSD)."""
+    a0 = a[..., 0]
+    empty = 1 - a0
+    other = np.clip(a0 - cover, 0, 1)                         # parts behind / lines, not the group
+    if depth is not None:
+        # skip only what is clearly IN FRONT of the group. Edge pixels carry the group's own depth
+        # (z == group_depth); requiring 'behind' left the anti-aliased ring un-inked: the white seam.
+        other = other * ((a0 < 0.5) | (depth >= group_depth * 0.995))
+    f = disk * other * op                                     # share of the pixel to repaint as ink
+    fill = disk * empty * op                                  # empty share the stroke fills (behind)
+    P = rgb * a * (1 - f / np.maximum(a0, 1e-6))[..., None] + ink * (f + fill)[..., None]
+    a = (a0 + fill)[..., None]
+    return P / np.maximum(a, 1e-6), a, disk * (other + empty)
 
 
 def composite(exr, group_keys, main_lines, glass_lines):
@@ -375,9 +432,11 @@ def composite(exr, group_keys, main_lines, glass_lines):
     pic.line_art('glassLines', glass_lines)
     n = pic.outlines(group_keys)
     img = pic.finish()
-    write_png(job['out'], img)
+    png = threading.Thread(target=write_png, args=(job['out'], img))
+    png.start()                                                  # beside the PSD
     if job.get('psd'):
         write_layers(pic, img)
+    png.join()
     return n
 
 
@@ -410,7 +469,7 @@ def write_layers(pic, img):
     colours stay live; the whole look (Inkwell's settings) goes into File Info for Pull look."""
     white = job.get('background', 'white') == 'white'
     stack = [{'name': 'Background', 'rgba': np.full((H, W, 4), 255, np.uint8)}] if white else []
-    rgba = {k: to8(np.concatenate([rgb, a], -1)) for k, (rgb, a) in pic.pixels.items()}
+    rgba = {k: to8(rgb, a) for k, (rgb, a) in pic.pixels.items()}
     for name, key, mode, opacity in psd_stack():
         layer = {'name': name, 'mode': mode, 'opacity': opacity}
         if key in pic.fills:                                   # one live colour: a Solid Color fill + mask
@@ -420,6 +479,6 @@ def write_layers(pic, img):
             stack.append(dict(layer, rgba=rgba[key]))
     stack.append({'name': 'Inkwell composite (reference)', 'rgba': img, 'visible': False})
     path = os.path.splitext(job['out'])[0] + '.psd'
-    psdwriter.write_psd(path, W, H, stack, np.ascontiguousarray(img[..., :3]) if white else img,
+    psdwriter.write_psd(path, W, H, stack, img[..., :3] if white else img,
                         instructions='Inkwell ' + json.dumps({'v': 2, 'look': job.get('look') or {}}))
     tlog('PSD: %d layers, %s' % (len(stack), path))

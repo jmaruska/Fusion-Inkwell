@@ -76,7 +76,7 @@ Photoshop. Not read back: Color Overlay effects, adjustment layers and painted c
 - `blender/render.py` runs the job. `build.py` makes the scene (welded meshes, white AO shading, color /
   highlight / emissive AOVs) for Cycles (sky light only = true AO, plus a soft camera-relative key);
   `lines.py` renders the Line Art strokes in their own pass; `composite.py` puts the picture together in
-  numpy: color base, shadow blend, highlight, glow, lines, bold outlines and background; `psdwriter.py`
+  numpy, on every CPU core (`parallel.py`): color base, shadow blend, highlight, glow, lines, bold outlines and background; `psdwriter.py`
   writes the PSD. The image uses the GPU and the toon lines the CPU, so the lines run at the same time, in a
   second Blender. Both are kept, so an Update remakes only the half its changes affect.
 - Framing: the render is a centered crop of the viewport with the chosen aspect, never anything
@@ -108,7 +108,7 @@ Settings, looks and caches live in `~/Library/Application Support/Autodesk/Inkwe
                 renders (a render, click to picture), model, exporter, capture (Fusion shading), job (Blender)
                 frame (framing overlay), picker (colors), pull + psdread (Pull look), prefs, selguard, log
     blender/    runs inside Blender: render.py (entry point), context (job, camera, color helpers),
-                build (scene), lines, composite, psdwriter
+                build (scene), lines, composite, parallel, psdwriter
     assets/     palette/ (the HTML page; weave.css holds every color token), icons/
     native/     colorpicker.swift (macOS color panel helper, built on first run)
   ```

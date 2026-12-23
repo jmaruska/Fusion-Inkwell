@@ -23,45 +23,50 @@ def _ink(color):
     return m
 
 
-def _set_edges(mod, contour, inner):
-    """Which edges a Line Art modifier draws: silhouettes, and/or the lines inside the shape (creases,
-    borders between two colours on one body, intersections)."""
+def _line_object(name):
+    """The Grease Pencil object that draws a pass's lines. Made without operators, and its modifiers are
+    off in the viewport from the start: Blender recomputed all the lines, for a viewport nobody sees,
+    after every operator and again before and after the render (2026-12-22)."""
+    gp = bpy.data.objects.new(name, bpy.data.grease_pencils.new(name))
+    bpy.context.scene.collection.objects.link(gp)
+    gp.show_in_front = True
+    gp.use_grease_pencil_lights = False                  # ink: the key light tinted where toon and bold strokes meet
+    gp.data.layers.new('Lines').frames.new(bpy.context.scene.frame_current)
+    return gp
+
+
+def _line_art(gp, collection, width, color, contour, inner):
+    """One Line Art modifier: the lines of a collection, width in world units. contour: silhouettes.
+    inner: the lines inside the shape (creases, borders between two colours on one body,
+    intersections). Every modifier after an object's first uses the first one's result, which is
+    nearly all of the work, so one object draws everything in a pass."""
+    ink = _ink(color)
+    if ink.name not in gp.data.materials:
+        gp.data.materials.append(ink)
+    mod = gp.modifiers.new('NPR_LineArt', 'LINEART')
+    mod.show_viewport = False
+    mod.use_cache = len(gp.modifiers) > 1
+    mod.target_layer, mod.target_material = 'Lines', ink
+    mod.source_type, mod.source_collection = 'COLLECTION', collection
+    mod.radius = 0.5 * width
+    mod.crease_threshold = math.radians(job.get('creaseDeg', 135))
     mod.use_contour = contour
     mod.use_crease = mod.use_material = inner
     mod.use_intersection = inner and bool(job.get('intersections', True))
     mod.use_loose = mod.use_edge_mark = False
-
-
-def add_lines(name, collection, weight_px, frame_h, color, inner=True, silhouette=1.0):
-    """One Line Art object for a collection. inner: also the lines inside the shape (off: contour
-    only). silhouette: contours this many times heavier than the inner lines."""
-    bpy.ops.object.grease_pencil_add(type='LINEART_SCENE')
-    gp = bpy.context.view_layer.objects.active
-    gp.name = name
-    gp.use_grease_pencil_lights = False                  # ink: the key light tinted where toon and bold strokes meet
-    ink = _ink(color)
-    gp.data.materials.clear(); gp.data.materials.append(ink)
-    mod = [m for m in gp.modifiers if 'LINEART' in m.type][0]
-    mod.target_material = ink
-    px_world = PX * frame_h / H                          # world length of one output pixel at target distance
-    mod.radius = 0.5 * weight_px * silhouette * px_world
-    mod.crease_threshold = math.radians(job.get('creaseDeg', 135))
-    mod.source_type = 'COLLECTION'; mod.source_collection = collection
     # (Back-face culling made Line Art ~30% faster but drew hidden edges through the drone, 2026-12-20.)
-    split = inner and abs(silhouette - 1.0) > 0.01
-    _set_edges(mod, True, inner and not split)
-    if split:
-        # a second modifier on the SAME object reuses the first one's occlusion result (use_cache);
-        # a second object would compute it all again
-        m2 = gp.modifiers.new('NPR_Inner', 'LINEART')
-        for attr in ('source_type', 'source_collection', 'target_layer', 'target_material', 'crease_threshold'):
-            setattr(m2, attr, getattr(mod, attr))
-        m2.use_cache = True
-        m2.radius = 0.5 * weight_px * px_world
-        _set_edges(m2, False, True)
-    if inner and job.get('lineFx'):
+
+
+def _toon_lines(gp, collection, px_world, silhouette=1.0):
+    """A collection's toon lines. silhouette: contours this many times heavier than the inner lines."""
+    width = job['detailPx'] * px_world
+    if abs(silhouette - 1.0) > 0.01:
+        _line_art(gp, collection, width * silhouette, TOON, True, False)
+        _line_art(gp, collection, width, TOON, False, True)
+    else:
+        _line_art(gp, collection, width, TOON, True, True)
+    if job.get('lineFx'):
         line_fx(gp, job['lineFx'], px_world)
-    return gp
 
 
 def line_fx(gp, fx, px_world):
@@ -97,15 +102,16 @@ def line_fx(gp, fx, px_world):
 
 
 def _render_pass(scene, label):
-    """Render only the strokes: every mesh hidden from the camera but still there for Line Art, so
-    parts in front still hide lines. 1 sample, no denoise. (EEVEE and Workbench were no faster: the
-    time is Line Art's, not the engine's, 2026-12-20.)"""
-    meshes = [(o, o.visible_camera) for o in scene.objects if o.type == 'MESH']
-    for o, _ in meshes:
-        o.visible_camera = False
-    c, r = scene.cycles, scene.render
-    before = c.samples, c.use_denoising, r.filepath
-    c.samples, c.use_denoising = 1, False
+    """Render only the strokes, with the Workbench engine: every mesh is drawn in a fully transparent
+    object color, but it's still there for Line Art, so parts in front still hide lines. (Cycles loaded the whole model for nothing, and had the lines computed twice, 2026-12-22.)"""
+    r, d = scene.render, scene.display
+    for o in scene.objects:
+        if o.type == 'MESH':
+            o.color = (0, 0, 0, 0)
+    before = r.engine, r.filepath
+    r.engine = 'BLENDER_WORKBENCH'
+    d.shading.color_type = 'OBJECT'
+    d.render_aa = 'OFF'                                  # strokes have their own antialiasing
     r.filepath = exr = os.path.join(tempfile.gettempdir(), 'npr_lines_%d.exr' % os.getpid())
     try:
         bpy.ops.render.render(write_still=True)
@@ -119,9 +125,7 @@ def _render_pass(scene, label):
         print('NPR lines pass failed:', e)
         return None
     finally:
-        c.samples, c.use_denoising, r.filepath = before
-        for o, visible in meshes:
-            o.visible_camera = visible
+        r.engine, r.filepath = before
         try:
             os.remove(exr)
         except OSError:
@@ -137,12 +141,12 @@ def main_lines(scene, frame_h):
     """The opaque parts: toon lines, and the outlines of single bold parts."""
     progress(0.0, 'Toon lines')
     clear_lines(scene)
+    gp, px_world = _line_object('NPR_Lines'), PX * frame_h / H      # world length of one output pixel at target distance
     toon = bpy.data.collections.get('NPR_TOON')
     if toon and len(toon.objects):
-        add_lines('NPR_Lines_Detail', toon, job['detailPx'], frame_h, TOON,
-                  silhouette=float(job.get('silhouetteWeight', 1.0)))
+        _toon_lines(gp, toon, px_world, float(job.get('silhouetteWeight', 1.0)))
     for col in [c for c in bpy.data.collections if c.name.startswith('NPR_BOLDPART_')]:
-        add_lines('NPR_Lines_%s' % col.name[4:], col, job['boldPx'], frame_h, BOLD, inner=False)
+        _line_art(gp, col, job['boldPx'] * px_world, BOLD, True, False)
     return _render_pass(scene, 'Toon lines')
 
 
@@ -152,5 +156,5 @@ def glass_lines(scene, frame_h, parts):
     clear_lines(scene)
     for o in parts:
         o.hide_render = False
-    add_lines('NPR_Lines_Glass', bpy.data.collections['NPR_GLASS'], job['detailPx'], frame_h, TOON)
+    _toon_lines(_line_object('NPR_Lines'), bpy.data.collections['NPR_GLASS'], PX * frame_h / H)
     return _render_pass(scene, 'Lines of %d translucent parts' % len(parts))

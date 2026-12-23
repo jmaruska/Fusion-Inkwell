@@ -74,9 +74,15 @@ class Psd(unittest.TestCase):
                     out += bytes([b[i]]) * (257 - n); i += 1
             return bytes(out)
         rng = np.random.default_rng(2)
-        for _ in range(100):
-            row = np.repeat(rng.integers(0, 4, 40), rng.integers(1, 300, 40)).astype(np.uint8)
-            self.assertEqual(unpack(psdwriter._packbits_row(row)), row.tobytes())
+        for width in (1, 2, 3, 127, 128, 129, 130, 257, 3000):          # packets hold up to 128 bytes
+            for longest in (2, 4, 300):
+                ch = np.stack([np.resize(np.repeat(rng.integers(0, 4, width), rng.integers(1, longest, width)), width)
+                               for _ in range(9)]).astype(np.uint8)
+                counts, data = psdwriter._packbits(ch)
+                self.assertEqual(sum(counts), len(data))
+                ends = np.cumsum(counts)
+                for row, n, end in zip(ch, counts, ends):
+                    self.assertEqual(unpack(data[end - n:end]), row.tobytes())
 
 
 if __name__ == '__main__':

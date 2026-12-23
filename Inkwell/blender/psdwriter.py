@@ -1,54 +1,75 @@
 """Minimal layered PSD writer (8-bit RGB, RLE): names, blend modes, opacity, visibility, Solid
 Color fill layers with masks, and File Info instructions (XMP).
 Spec: Adobe Photoshop File Formats Specification."""
-import struct, numpy as np
+import struct
+
+import numpy as np
+
+from parallel import by_rows, each, strips
 
 BLEND = {'NORMAL': b'norm', 'MULTIPLY': b'mul ', 'LINEARBURN': b'lbrn', 'COLORBURN': b'idiv',
          'SCREEN': b'scrn', 'OVERLAY': b'over'}
 
 
-def _packbits_row(row):
-    """PackBits one row (uint8 1-D) -> bytes."""
-    n = row.size
-    if n == 0:
-        return b''
-    # run starts where the value changes
-    change = np.flatnonzero(np.diff(row)) + 1
-    starts = np.concatenate(([0], change))
-    lens = np.diff(np.concatenate((starts, [n])))
-    out = bytearray()
-    lit_start = None
-    rb = row.tobytes()
+def _packbits(ch):
+    """PackBits a whole channel (HxW uint8), row by row as PSD wants it but computed all at once.
+    Returns (each row's byte count, the bytes)."""
+    H, W = ch.shape
+    flat = np.ascontiguousarray(ch).ravel()
+    # runs of equal bytes; a row's start always starts one
+    new = np.empty(flat.size, bool)
+    np.not_equal(flat[1:], flat[:-1], out=new[1:])
+    new[::W] = True
+    starts = np.flatnonzero(new)
+    long = np.diff(starts, append=flat.size) >= 3         # worth a run packet; shorter ones go in literals
+    # packets: each long run, and each stretch of short runs up to the next long run or the row's end
+    head = long.copy()
+    head[0] = True
+    head[1:] |= long[:-1]
+    head |= starts % W == 0
+    start, is_run = starts[head], long[head]
+    length = np.diff(start, append=flat.size)
+    # a packet holds up to 128 bytes: split the longer ones
+    n = (length + 127) // 128
+    first = np.repeat(np.cumsum(n) - n, n)
+    end = np.repeat(start + length, n)
+    start = np.repeat(start, n) + 128 * (np.arange(first.size) - first)
+    length = np.minimum(128, end - start)
+    is_run = np.repeat(is_run, n) & (length > 1)
+    # a run is (257 - length, value), a literal (length - 1, its bytes)
+    size = np.where(is_run, 2, 1 + length)
+    at = np.cumsum(size) - size
+    out = np.empty(at[-1] + size[-1], np.uint8)
+    literal = np.ones(out.size, bool)
+    out[at] = np.where(is_run, 257 - length, length - 1)
+    literal[at] = False
+    out[at[is_run] + 1] = flat[start[is_run]]
+    literal[at[is_run] + 1] = False
+    out[literal] = flat[np.repeat(~is_run, length)]
+    return np.add.reduceat(size, np.searchsorted(start, np.arange(H) * W)), out.tobytes()
 
-    def flush_lit(a, b):
-        while a < b:
-            k = min(128, b - a)
-            out.append(k - 1); out.extend(rb[a:a + k]); a += k
 
-    for s, l in zip(starts.tolist(), lens.tolist()):
-        if l >= 3:
-            if lit_start is not None:
-                flush_lit(lit_start, s); lit_start = None
-            v = rb[s]
-            while l > 0:
-                k = min(128, l)
-                if k >= 2:
-                    out.append(257 - k); out.append(v)
-                else:
-                    out.append(0); out.append(v)
-                l -= k
-        else:
-            if lit_start is None:
-                lit_start = s
-    if lit_start is not None:
-        flush_lit(lit_start, n)
-    return bytes(out)
+class _Channels:
+    """Encoded channels. Layers share images (the three shadow layers; the reference and the merged
+    image), so each is encoded once: the same memory is the same channel."""
 
+    def __init__(self, channels):
+        todo = {self._key(c): c for c in channels}
+        cuts = strips(channels[0].shape[0])
+        parts = iter(each(_packbits, [c[s] for c in todo.values() for s in cuts]))
+        self._done = {}
+        for key in todo:
+            counts, data = zip(*(next(parts) for _ in cuts))
+            self._done[key] = np.concatenate(counts), b''.join(data)
 
-def _rle_channel(ch):
-    """(counts: list of row byte lengths, data bytes) for one HxW uint8 channel."""
-    rows = [_packbits_row(r) for r in ch]
-    return [len(r) for r in rows], b''.join(rows)
+    @staticmethod
+    def _key(ch):
+        return ch.__array_interface__['data'][0], ch.strides, ch.shape
+
+    def rle(self, ch):
+        """(row counts as PSD stores them, data)"""
+        counts, data = self._done[self._key(ch)]
+        return counts.astype('>u2').tobytes(), data
 
 
 def _pascal(name, pad):
@@ -87,6 +108,12 @@ def _resource(rid, data):
     return b'8BIM' + struct.pack('>H', rid) + b'\0\0' + struct.pack('>I', len(data)) + d
 
 
+@by_rows
+def _matted_with_white(img):
+    a = img[..., 3:4].astype(np.float32) / 255
+    return np.concatenate([(img[..., :3] * a + 255 * (1 - a) + 0.5).astype(np.uint8), img[..., 3:4]], -1)
+
+
 def write_psd(path, width, height, layers, merged, instructions=None):
     """layers: bottom first, each dict(name, mode, opacity 0-100, visible) plus either
     rgba (uint8 HxWx4), or fill (r, g, b 0-255) + mask (uint8 HxW): a Solid Color fill layer,
@@ -96,8 +123,12 @@ def write_psd(path, width, height, layers, merged, instructions=None):
     W, H = width, height
     mch = merged.shape[2]
     if mch == 4:                                  # stored matted with white, per the spec
-        a = merged[..., 3:4].astype(np.float32) / 255
-        merged = np.concatenate([(merged[..., :3] * a + 255 * (1 - a) + 0.5).astype(np.uint8), merged[..., 3:4]], -1)
+        merged = _matted_with_white(merged)
+    planes = [m for L in layers for m in ([L['mask']] if L.get('fill') is not None else [L['rgba'][..., i] for i in range(4)])]
+    channels = _Channels(planes + [merged[..., c] for c in range(mch)])
+
+    def blob_of(ch):
+        return struct.pack('>H', 1) + b''.join(channels.rle(ch))
     out = bytearray()
     out += b'8BPS' + struct.pack('>H', 1) + b'\0' * 6 + struct.pack('>HIIHH', mch, H, W, 8, 3)
     out += struct.pack('>I', 0)                                             # colour mode data
@@ -106,9 +137,6 @@ def write_psd(path, width, height, layers, merged, instructions=None):
     # ---- layers
     recs, chdata = bytearray(), bytearray()
     for L in layers:
-        def blob_of(ch):
-            counts, data = _rle_channel(np.ascontiguousarray(ch))
-            return struct.pack('>H', 1) + struct.pack('>%dH' % H, *counts) + data
         fill = L.get('fill')
         if fill is None:
             enc = [(cid, blob_of(L['rgba'][..., idx])) for cid, idx in ((-1, 3), (0, 0), (1, 1), (2, 2))]
@@ -144,10 +172,7 @@ def write_psd(path, width, height, layers, merged, instructions=None):
     lm = struct.pack('>I', len(info)) + info + struct.pack('>I', 0)        # + empty global mask info
     out += struct.pack('>I', len(lm)) + lm
     # ---- merged image: RLE, all row counts first, then the data, channel by channel
-    counts_all, data_all = [], bytearray()
-    for c in range(mch):
-        counts, data = _rle_channel(np.ascontiguousarray(merged[..., c]))
-        counts_all += counts; data_all += data
-    out += struct.pack('>H', 1) + struct.pack('>%dH' % len(counts_all), *counts_all) + data_all
+    encoded = [channels.rle(merged[..., c]) for c in range(mch)]
+    out += struct.pack('>H', 1) + b''.join(counts for counts, _ in encoded) + b''.join(data for _, data in encoded)
     with open(path, 'wb') as f:
         f.write(out)

@@ -164,8 +164,8 @@ def _make_lines(scene, frame_h, glass, key):
 
 def _start_lines(key):
     """The toon lines in a second Blender, from scene.blend, while this one renders the image. Line Art
-    keeps the CPU busy and Cycles the GPU, so neither slows the other (M4 Max, 3840 px: 13.5 s for both
-    instead of 23, 2026-12-22). The stdin pipe is its lifeline: it closes when this process ends,
+    keeps the CPU busy and Cycles the GPU, so neither slows the other. (M4 Max, 3840 px, 200 parts: 2 s
+    of lines beside 6-10 s of image, 2026-12-22.) The stdin pipe is its lifeline: it closes when this process ends,
     however that happens (Cancel, a crash), and the second Blender quits with it."""
     with open(_kept('lines.log'), 'w') as log:
         try:
